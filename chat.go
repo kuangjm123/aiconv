@@ -12,6 +12,7 @@ type chatMsg struct {
 	ReasoningContent json.RawMessage `json:"reasoning_content"`
 	Reasoning        json.RawMessage `json:"reasoning"`
 	ReasoningDetails json.RawMessage `json:"reasoning_details"`
+	ExtraContent     json.RawMessage `json:"extra_content,omitempty"`
 	ToolCalls        []chatCall      `json:"tool_calls"`
 	ToolCallID       string          `json:"tool_call_id"`
 }
@@ -688,7 +689,14 @@ func encodeChatReply(r Reply, opt *Options) ([]byte, error) {
 	return marshal(out)
 }
 
-type chatDecoder struct{ started bool }
+type chatDecoder struct {
+	started  bool
+	hold     map[int]*chatCall
+	held     []int
+	live     int
+	thinking bool
+	pending  string
+}
 
 func (d *chatDecoder) consume(_, data string, emit func(Event) error) error {
 	if data == "[DONE]" {
@@ -732,11 +740,30 @@ func (d *chatDecoder) consume(_, data string, emit func(Event) error) error {
 		msg = chunk.Choices[0].Message
 	}
 	if think := firstText(msg.ReasoningContent, msg.Reasoning, msg.ReasoningDetails); think != "" {
+		if err := d.flushTools(emit); err != nil {
+			return err
+		}
 		if err := emit(Event{Kind: evThink, Text: think}); err != nil {
 			return err
 		}
 	}
-	for _, p := range chatContent(msg.Content) {
+	parts := chatContent(msg.Content)
+	if thoughtContent(msg) {
+		for i, p := range parts {
+			if p.Kind == Text {
+				parts[i].Kind = Thinking
+			}
+		}
+	}
+	if d.thinking || d.pending != "" || beginsThink(msg) {
+		parts = d.splitThink(parts)
+	}
+	for _, p := range parts {
+		if p.Kind == Text || p.Kind == Thinking {
+			if err := d.flushTools(emit); err != nil {
+				return err
+			}
+		}
 		if err := emit(partEvent(p)); err != nil {
 			return err
 		}
@@ -746,6 +773,62 @@ func (d *chatDecoder) consume(_, data string, emit func(Event) error) error {
 		if tc.Index != nil {
 			idx = *tc.Index
 		}
+		if d.hold == nil {
+			d.hold = map[int]*chatCall{}
+			d.live = -1
+		}
+		if d.live == -1 || idx == d.live {
+			if err := d.liveCall(idx, tc, emit); err != nil {
+				return err
+			}
+			continue
+		}
+		buf := d.hold[idx]
+		if buf == nil {
+			cp := tc
+			d.hold[idx] = &cp
+			d.held = append(d.held, idx)
+			continue
+		}
+		if buf.ID == "" {
+			buf.ID = tc.ID
+		}
+		if buf.Function.Name == "" {
+			buf.Function.Name = tc.Function.Name
+		}
+		if len(buf.ExtraContent) == 0 {
+			buf.ExtraContent = tc.ExtraContent
+		}
+		buf.Function.Arguments += tc.Function.Arguments
+	}
+	if fr := chunk.Choices[0].FinishReason; fr != "" && fr != "null" {
+		if err := d.flushTools(emit); err != nil {
+			return err
+		}
+		return emit(Event{Kind: evStop, Stop: stopFromChat(fr)})
+	}
+	return nil
+}
+
+func (d *chatDecoder) liveCall(idx int, tc chatCall, emit func(Event) error) error {
+	if d.live == -1 {
+		d.live = idx
+	}
+	if tc.ID != "" || tc.Function.Name != "" {
+		if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: tc.ID, Name: tc.Function.Name, Signature: googleSignature(tc.ExtraContent)}); err != nil {
+			return err
+		}
+	}
+	if tc.Function.Arguments != "" {
+		return emit(Event{Kind: evToolArgs, Index: idx, HasIndex: true, Text: tc.Function.Arguments})
+	}
+	return nil
+}
+
+func (d *chatDecoder) flushTools(emit func(Event) error) error {
+	d.live = -1
+	for _, idx := range d.held {
+		tc := d.hold[idx]
 		if tc.ID != "" || tc.Function.Name != "" {
 			if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: tc.ID, Name: tc.Function.Name, Signature: googleSignature(tc.ExtraContent)}); err != nil {
 				return err
@@ -757,10 +840,88 @@ func (d *chatDecoder) consume(_, data string, emit func(Event) error) error {
 			}
 		}
 	}
-	if fr := chunk.Choices[0].FinishReason; fr != "" && fr != "null" {
-		return emit(Event{Kind: evStop, Stop: stopFromChat(fr)})
-	}
+	d.hold = nil
+	d.held = nil
 	return nil
+}
+
+func (d *chatDecoder) end(emit func(Event) error) error {
+	if d.pending != "" {
+		p := d.pending
+		d.pending = ""
+		if err := emit(Event{Kind: evText, Text: p}); err != nil {
+			return err
+		}
+	}
+	return d.flushTools(emit)
+}
+
+func beginsThink(m chatMsg) bool {
+	s, ok := asString(m.Content)
+	if !ok {
+		return false
+	}
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "<think") || strings.HasPrefix("<think", t)
+}
+
+func thoughtContent(m chatMsg) bool {
+	var v struct {
+		Google struct {
+			Thought bool `json:"thought"`
+		} `json:"google"`
+	}
+	_ = json.Unmarshal(m.ExtraContent, &v)
+	return v.Google.Thought
+}
+
+// splitThink moves text inside literal <think>…</think> tags from Text to
+// Thinking. A tag may be split across chunks, so a trailing piece that could
+// be the start of "<think>" waits in d.pending until the tag is confirmed.
+func (d *chatDecoder) splitThink(parts []Part) []Part {
+	if len(parts) == 0 || parts[0].Kind != Text {
+		return parts
+	}
+	s := d.pending + parts[0].Text
+	d.pending = ""
+	var out []Part
+	for {
+		if d.thinking {
+			end := strings.Index(s, "</think>")
+			if end < 0 {
+				if s != "" {
+					out = append(out, Part{Kind: Thinking, Text: s})
+				}
+				break
+			}
+			out = append(out, Part{Kind: Thinking, Text: s[:end]})
+			s = s[end+len("</think>"):]
+			d.thinking = false
+			continue
+		}
+		i := strings.Index(s, "<think>")
+		if i >= 0 {
+			if i > 0 {
+				out = append(out, Part{Kind: Text, Text: s[:i]})
+			}
+			s = s[i+len("<think>"):]
+			d.thinking = true
+			continue
+		}
+		for k := len("<think>") - 1; k >= 1; k-- {
+			tag := "<think>"[:k]
+			if strings.HasSuffix(s, tag) {
+				d.pending = tag
+				s = s[:len(s)-k]
+				break
+			}
+		}
+		if s != "" {
+			out = append(out, Part{Kind: Text, Text: s})
+		}
+		break
+	}
+	return append(out, parts[1:]...)
 }
 
 func wireText(raw json.RawMessage) string {
@@ -779,7 +940,7 @@ func wireText(raw json.RawMessage) string {
 func partEvent(p Part) Event {
 	switch p.Kind {
 	case Text:
-		return Event{Kind: evText, Text: p.Text}
+		return Event{Kind: evText, Text: p.Text, Signature: p.Signature}
 	case Thinking:
 		return Event{Kind: evThink, Text: p.Text, Signature: p.Signature, Sealed: p.Sealed, SealedBy: p.SealedBy}
 	case Image:

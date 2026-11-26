@@ -169,7 +169,7 @@ Chat 读 `max_tokens` 或 `max_completion_tokens`，写出 `max_tokens`。Respon
 
 Chat、Anthropic、Responses 会把工具参数的增量写出去。Gemini 把一个 `functionCall` 攒到下一次事件或结束。Ollama 立刻写出文本和思考增量；工具调用和 token 计数只出现在最后的 `done` 行，该行的 `content` 为空，避免把已经流过的文本再写一遍。Gemini 的流是增量片段，不是累积快照。
 
-并行工具参数的交错只对带 `index` 的 Chat 流可靠。Anthropic 编码把参数增量加到当前打开的工具块。一条流里顺序出现的单个工具是确定的。
+工具参数交错到达时（Chat 按 `index`、Responses 按 `output_index`），解码器把后一个调用先搁下，到前一个发完、流结束或 `[DONE]` 再按顺序补发，所以编码器看到的一直是排好序的单个调用。Anthropic 编码把参数增量加到当前打开的工具块。Chat 里包在 `<think>` 标签里的正文收成思考；`extra_content.google.thought` 标记的 content 也是思考。Gemini 打在正文上的 `thoughtSignature` 随流保留，写回 Gemini 时还原。密封的推理（Anthropic 的 `redacted_thinking`、Responses 的 `encrypted_content`）只由原协议的编码器写回，跨协议时丢掉。Gemini 的流可以包在 Code Assist 的 `response` 信封里；写出去时不包。
 
 错误在任何内容之前：不写，返回错误。错误在已经说出内容之后：按目标形状写出，并且返回错误。空回复是错误。
 

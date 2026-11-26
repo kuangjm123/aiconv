@@ -135,6 +135,14 @@ type geminiPart struct {
 		Name string          `json:"name"`
 		Args json.RawMessage `json:"args"`
 	} `json:"functionCall"`
+	ExecutableCode *struct {
+		Language string `json:"language"`
+		Code     string `json:"code"`
+	} `json:"executableCode"`
+	CodeExecutionResult *struct {
+		Outcome string `json:"outcome"`
+		Output  string `json:"output"`
+	} `json:"codeExecutionResult"`
 	FunctionResponse *struct {
 		ID       string          `json:"id"`
 		Name     string          `json:"name"`
@@ -148,9 +156,17 @@ func (c geminiContent) parts() []Part {
 		switch {
 		case p.FunctionCall != nil:
 			out = append(out, Part{
-				Kind: ToolCall, ID: p.FunctionCall.ID, Name: p.FunctionCall.Name,
+				Kind: ToolCall, ID: p.FunctionCall.ID, Name: strings.TrimPrefix(p.FunctionCall.Name, "default_api:"),
 				Args: argsObject(p.FunctionCall.Args), Signature: p.ThoughtSignature,
 			})
+		case p.ExecutableCode != nil:
+			lang := strings.ToLower(p.ExecutableCode.Language)
+			if lang == "language_unspecified" {
+				lang = ""
+			}
+			out = append(out, Part{Kind: Text, Text: "```" + lang + "\n" + p.ExecutableCode.Code + "\n```"})
+		case p.CodeExecutionResult != nil:
+			out = append(out, Part{Kind: Text, Text: "```\n" + p.CodeExecutionResult.Output + "\n```"})
 		case p.FunctionResponse != nil:
 			out = append(out, Part{
 				Kind: ToolResult, CallID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name,
@@ -676,13 +692,24 @@ func encodeGeminiReply(r Reply, opt *Options) ([]byte, error) {
 	return marshal(out)
 }
 
-type geminiDecoder struct{ started bool }
+type geminiDecoder struct {
+	started  bool
+	searched bool
+}
 
 func (d *geminiDecoder) consume(_, data string, emit func(Event) error) error {
-	reply, err := decodeGeminiReply(geminiCamel([]byte(data)))
+	body := []byte(data)
+	var env struct {
+		Response json.RawMessage `json:"response"`
+	}
+	if json.Unmarshal(body, &env) == nil && !blank(env.Response) {
+		body = env.Response
+	}
+	body = geminiCamel(body)
+	reply, err := decodeGeminiReply(body)
 	if err != nil {
 		var doc map[string]json.RawMessage
-		if json.Unmarshal([]byte(data), &doc) == nil && !blank(doc["error"]) {
+		if json.Unmarshal(body, &doc) == nil && !blank(doc["error"]) {
 			return emit(Event{Kind: evError, Text: wireText(doc["error"])})
 		}
 		return err
@@ -705,11 +732,43 @@ func (d *geminiDecoder) consume(_, data string, emit func(Event) error) error {
 			ev = Event{Kind: evToolArgs, Index: toolN, HasIndex: true, Text: argsString(p.Args)}
 			toolN++
 		}
-		if p.Kind == Text && p.Text == "" {
+		if p.Kind == Text && p.Text == "" && p.Signature == "" {
 			continue
 		}
 		if err := emit(ev); err != nil {
 			return err
+		}
+	}
+	// Grounding metadata accompanies the chunk, not the reply parts; only the
+	// first one becomes a search event.
+	var raw struct {
+		Candidates []struct {
+			FinishReason      string `json:"finishReason"`
+			GroundingMetadata *struct {
+				WebSearchQueries []string `json:"webSearchQueries"`
+				GroundingChunks  []struct {
+					Web *struct {
+						URI   string `json:"uri"`
+						Title string `json:"title"`
+					} `json:"web"`
+				} `json:"groundingChunks"`
+			} `json:"groundingMetadata"`
+		} `json:"candidates"`
+	}
+	_ = json.Unmarshal(body, &raw)
+	if !d.searched && len(raw.Candidates) > 0 && raw.Candidates[0].GroundingMetadata != nil {
+		gm := raw.Candidates[0].GroundingMetadata
+		if len(gm.WebSearchQueries) > 0 {
+			d.searched = true
+			ev := Event{Kind: evSearch, Text: strings.Join(gm.WebSearchQueries, "; ")}
+			for _, c := range gm.GroundingChunks {
+				if c.Web != nil {
+					ev.Hits = append(ev.Hits, Hit{URL: c.Web.URI, Title: c.Web.Title})
+				}
+			}
+			if err := emit(ev); err != nil {
+				return err
+			}
 		}
 	}
 	if reply.Usage != (Usage{}) {
@@ -717,19 +776,17 @@ func (d *geminiDecoder) consume(_, data string, emit func(Event) error) error {
 			return err
 		}
 	}
-	if reply.Stop != "" && reply.Stop != "stop" || hasCalls(reply.Parts) {
-		return emit(Event{Kind: evStop, Stop: stopFromGemini(stopToGemini(reply.Stop))})
-	}
 	// A chunk with finishReason STOP still has to end the reply. decodeGeminiReply
 	// maps an empty finish reason and STOP both to stop, so look at the raw chunk.
-	var raw struct {
-		Candidates []struct {
-			FinishReason string `json:"finishReason"`
-		} `json:"candidates"`
+	finish := ""
+	if len(raw.Candidates) > 0 {
+		finish = raw.Candidates[0].FinishReason
 	}
-	_ = json.Unmarshal(geminiCamel([]byte(data)), &raw)
-	if len(raw.Candidates) > 0 && raw.Candidates[0].FinishReason != "" {
-		return emit(Event{Kind: evStop, Stop: stopFromGemini(raw.Candidates[0].FinishReason)})
+	if hasCalls(reply.Parts) && (finish == "" || stopFromGemini(finish) == "stop") {
+		return emit(Event{Kind: evStop, Stop: "tool"})
+	}
+	if finish != "" {
+		return emit(Event{Kind: evStop, Stop: stopFromGemini(finish)})
 	}
 	return nil
 }
@@ -758,13 +815,17 @@ func (e *geminiEncoder) emit(ev Event) error {
 		e.model, e.id = ev.Model, ev.ID
 		e.usage.merge(ev.Usage)
 	case evText:
-		if ev.Text == "" {
+		if ev.Text == "" && ev.Signature == "" {
 			return nil
 		}
 		if err := e.flushCall(); err != nil {
 			return err
 		}
-		return e.chunk([]any{map[string]any{"text": ev.Text}}, "")
+		part := map[string]any{"text": ev.Text}
+		if ev.Signature != "" {
+			part["thoughtSignature"] = ev.Signature
+		}
+		return e.chunk([]any{part}, "")
 	case evThink:
 		if ev.Text == "" {
 			return nil

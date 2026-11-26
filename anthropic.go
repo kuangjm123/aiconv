@@ -532,8 +532,9 @@ func encodeAnthropicReply(r Reply, opt *Options) ([]byte, error) {
 }
 
 type anthDecoder struct {
-	started bool
-	kind    map[int]string
+	started  bool
+	kind     map[int]string
+	fullArgs map[int]bool
 }
 
 func (d *anthDecoder) consume(event, data string, emit func(Event) error) error {
@@ -572,38 +573,66 @@ func (d *anthDecoder) consume(event, data string, emit func(Event) error) error 
 			d.kind = map[int]string{}
 		}
 		var b struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Data string `json:"data"`
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Text      string          `json:"text"`
+			Thinking  string          `json:"thinking"`
+			Signature string          `json:"signature"`
+			Input     json.RawMessage `json:"input"`
 		}
 		_ = json.Unmarshal(ev.ContentBlock, &b)
 		d.kind[ev.Index] = b.Type
 		switch b.Type {
 		case "tool_use":
-			return emit(Event{Kind: evToolStart, Index: ev.Index, HasIndex: true, ID: b.ID, Name: b.Name})
+			if err := emit(Event{Kind: evToolStart, Index: ev.Index, HasIndex: true, ID: b.ID, Name: b.Name}); err != nil {
+				return err
+			}
+			if !blank(b.Input) && string(bytesTrim(b.Input)) != "{}" {
+				if d.fullArgs == nil {
+					d.fullArgs = map[int]bool{}
+				}
+				d.fullArgs[ev.Index] = true
+				return emit(Event{Kind: evToolArgs, Index: ev.Index, HasIndex: true, Text: string(bytesTrim(b.Input))})
+			}
 		case "thinking":
-			return emit(Event{Kind: evThinkStart})
+			if err := emit(Event{Kind: evThinkStart}); err != nil {
+				return err
+			}
+			if b.Thinking != "" || b.Signature != "" {
+				return emit(Event{Kind: evThink, Text: b.Thinking, Signature: b.Signature})
+			}
 		case "redacted_thinking":
 			return emit(Event{Kind: evThink, Sealed: ev.ContentBlock, SealedBy: "anthropic"})
+		case "text":
+			if b.Text != "" {
+				return emit(Event{Kind: evText, Text: b.Text})
+			}
 		}
 	case "content_block_delta":
+		if d.kind[ev.Index] == "server_tool_use" {
+			return nil
+		}
 		var delta struct {
 			Type        string `json:"type"`
 			Text        string `json:"text"`
 			Thinking    string `json:"thinking"`
 			Signature   string `json:"signature"`
 			PartialJSON string `json:"partial_json"`
+			Estimated   *int   `json:"estimated_tokens"`
 		}
 		_ = json.Unmarshal(ev.Delta, &delta)
 		switch delta.Type {
 		case "text_delta":
 			return emit(Event{Kind: evText, Text: delta.Text})
 		case "thinking_delta":
-			return emit(Event{Kind: evThink, Text: delta.Thinking})
+			return emit(Event{Kind: evThink, Text: delta.Thinking, Estimated: delta.Estimated})
 		case "signature_delta":
 			return emit(Event{Kind: evThink, Signature: delta.Signature})
 		case "input_json_delta":
+			if d.fullArgs[ev.Index] {
+				return nil
+			}
 			return emit(Event{Kind: evToolArgs, Index: ev.Index, HasIndex: true, Text: delta.PartialJSON})
 		}
 	case "message_delta":
@@ -668,6 +697,9 @@ func (e *anthEncoder) emit(ev Event) error {
 		return e.openBlock("thinking", nil)
 	case evThink:
 		if len(ev.Sealed) > 0 {
+			if ev.SealedBy != "anthropic" {
+				return nil
+			}
 			if err := e.closeBlock(); err != nil {
 				return err
 			}
@@ -677,7 +709,16 @@ func (e *anthEncoder) emit(ev Event) error {
 			})
 		}
 		if ev.Text == "" && ev.Signature == "" {
-			return nil
+			if ev.Estimated == nil {
+				return nil
+			}
+			if err := e.openBlock("thinking", nil); err != nil {
+				return err
+			}
+			return e.event("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": e.index,
+				"delta": map[string]any{"type": "thinking_delta", "thinking": "", "estimated_tokens": *ev.Estimated},
+			})
 		}
 		if err := e.openBlock("thinking", nil); err != nil {
 			return err

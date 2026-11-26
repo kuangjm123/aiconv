@@ -251,10 +251,18 @@ func responseOutput(raw json.RawMessage) (string, []Part) {
 
 func responseSearch(item respItem) Part {
 	var action struct {
-		Query string `json:"query"`
+		Query   string `json:"query"`
+		Sources []struct {
+			URL   string `json:"url"`
+			Title string `json:"title"`
+		} `json:"sources"`
 	}
 	_ = json.Unmarshal(item.Action, &action)
-	return Part{Kind: Search, Text: action.Query}
+	p := Part{Kind: Search, Text: action.Query}
+	for _, s := range action.Sources {
+		p.Hits = append(p.Hits, Hit{URL: s.URL, Title: s.Title})
+	}
+	return p
 }
 
 func decodeResponsesFormat(raw json.RawMessage) (*Format, json.RawMessage) {
@@ -615,12 +623,25 @@ func encodeResponsesReply(r Reply, opt *Options) ([]byte, error) {
 type respDecoder struct {
 	started bool
 	saw     bool
+	hasCall bool
+	init    bool
+	live    int
+	pend    map[int]*respPend
+	order   []int
+}
+
+// respPend is a function call whose deltas arrived before its turn; its
+// start and arguments wait until the call before it has finished.
+type respPend struct {
+	id, name string
+	args     strings.Builder
 }
 
 func (d *respDecoder) consume(event, data string, emit func(Event) error) error {
 	var ev struct {
 		Type        string          `json:"type"`
 		Delta       string          `json:"delta"`
+		Arguments   string          `json:"arguments"`
 		Response    json.RawMessage `json:"response"`
 		Item        respItem        `json:"item"`
 		Error       json.RawMessage `json:"error"`
@@ -637,6 +658,10 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 	if typ == "error" || !blank(ev.Error) {
 		return emit(Event{Kind: evError, Text: wireText(ev.Error)})
 	}
+	if !d.init {
+		d.init = true
+		d.live = -1
+	}
 	switch {
 	case typ == "response.created" || typ == "response.in_progress":
 		var head struct {
@@ -650,23 +675,63 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		}
 	case typ == "response.output_text.delta" || typ == "response.refusal.delta":
 		d.saw = true
+		if err := d.flushPend(emit); err != nil {
+			return err
+		}
 		return emit(Event{Kind: evText, Text: ev.Delta})
 	case typ == "response.reasoning_summary_text.delta" || typ == "response.reasoning_text.delta":
 		d.saw = true
+		if err := d.flushPend(emit); err != nil {
+			return err
+		}
 		return emit(Event{Kind: evThink, Text: ev.Delta})
 	case typ == "response.output_item.added" && (ev.Item.Type == "reasoning"):
-		return emit(Event{Kind: evThinkStart})
+		return emit(Event{Kind: evThinkStart, ID: ev.Item.ID})
 	case typ == "response.output_item.added" && (ev.Item.Type == "function_call" || ev.Item.Type == "custom_tool_call"):
 		d.saw = true
-		return emit(Event{Kind: evToolStart, Index: ev.OutputIndex, HasIndex: true, ID: ev.Item.CallID, Name: ev.Item.Name})
+		d.hasCall = true
+		if d.live == -1 {
+			d.live = ev.OutputIndex
+			return emit(Event{Kind: evToolStart, Index: ev.OutputIndex, HasIndex: true, ID: ev.Item.CallID, Name: ev.Item.Name})
+		}
+		d.holdCall(ev.OutputIndex, ev.Item.CallID, ev.Item.Name)
 	case typ == "response.function_call_arguments.delta":
 		d.saw = true
-		return emit(Event{Kind: evToolArgs, Index: ev.OutputIndex, HasIndex: true, Text: ev.Delta})
-	case typ == "response.output_item.added" && ev.Item.Type == "web_search_call":
+		if ev.OutputIndex == d.live {
+			return emit(Event{Kind: evToolArgs, Index: ev.OutputIndex, HasIndex: true, Text: ev.Delta})
+		}
+		d.holdCall(ev.OutputIndex, "", "").args.WriteString(ev.Delta)
+	case typ == "response.function_call_arguments.done":
+		if ev.OutputIndex != d.live && ev.Arguments != "" {
+			p := d.holdCall(ev.OutputIndex, "", "")
+			if p.args.Len() == 0 {
+				p.args.WriteString(ev.Arguments)
+			}
+		}
+	case typ == "response.output_item.done" && ev.Item.Type == "web_search_call":
 		d.saw = true
-		return emit(Event{Kind: evSearch, Text: responseSearch(ev.Item).Text})
+		p := responseSearch(ev.Item)
+		return emit(Event{Kind: evSearch, Text: p.Text, Hits: p.Hits})
+	case typ == "response.output_item.done" && ev.Item.Type == "reasoning" && ev.Item.Encrypted != "":
+		var holder struct {
+			Item json.RawMessage `json:"item"`
+		}
+		_ = json.Unmarshal([]byte(data), &holder)
+		return emit(Event{Kind: evThink, Sealed: holder.Item, SealedBy: "responses"})
 	case typ == "response.completed" || typ == "response.incomplete" || typ == "response.failed":
 		if !d.saw && !blank(ev.Response) {
+			var status struct {
+				Status string          `json:"status"`
+				Error  json.RawMessage `json:"error"`
+			}
+			_ = json.Unmarshal(ev.Response, &status)
+			if status.Status == "failed" {
+				text := wireText(status.Error)
+				if text == "" {
+					text = "response failed"
+				}
+				return emit(Event{Kind: evError, Text: text})
+			}
 			reply, err := decodeResponsesReply(ev.Response)
 			if err != nil {
 				return err
@@ -700,11 +765,22 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		var head struct {
 			Status     string          `json:"status"`
 			Usage      json.RawMessage `json:"usage"`
+			Error      json.RawMessage `json:"error"`
 			Incomplete *struct {
 				Reason string `json:"reason"`
 			} `json:"incomplete_details"`
 		}
 		_ = json.Unmarshal(ev.Response, &head)
+		if head.Status == "failed" {
+			text := wireText(head.Error)
+			if text == "" {
+				text = "response failed"
+			}
+			return emit(Event{Kind: evError, Text: text})
+		}
+		if err := d.flushPend(emit); err != nil {
+			return err
+		}
 		reason := ""
 		if head.Incomplete != nil {
 			reason = head.Incomplete.Reason
@@ -712,9 +788,54 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		if err := emit(Event{Kind: evUsage, Usage: usageFromResponses(head.Usage)}); err != nil {
 			return err
 		}
-		return emit(Event{Kind: evStop, Stop: responsesStop(head.Status, reason)})
+		stop := responsesStop(head.Status, reason)
+		if stop == "stop" && d.hasCall {
+			stop = "tool"
+		}
+		return emit(Event{Kind: evStop, Stop: stop})
 	}
 	return nil
+}
+
+func (d *respDecoder) holdCall(idx int, id, name string) *respPend {
+	if d.pend == nil {
+		d.pend = map[int]*respPend{}
+	}
+	p := d.pend[idx]
+	if p == nil {
+		p = &respPend{}
+		d.pend[idx] = p
+		d.order = append(d.order, idx)
+	}
+	if id != "" {
+		p.id = id
+	}
+	if name != "" {
+		p.name = name
+	}
+	return p
+}
+
+func (d *respDecoder) flushPend(emit func(Event) error) error {
+	d.live = -1
+	for _, idx := range d.order {
+		p := d.pend[idx]
+		if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: p.id, Name: p.name}); err != nil {
+			return err
+		}
+		if p.args.Len() > 0 {
+			if err := emit(Event{Kind: evToolArgs, Index: idx, HasIndex: true, Text: p.args.String()}); err != nil {
+				return err
+			}
+		}
+	}
+	d.pend = nil
+	d.order = nil
+	return nil
+}
+
+func (d *respDecoder) end(emit func(Event) error) error {
+	return d.flushPend(emit)
 }
 
 type respEncoder struct {
@@ -728,6 +849,7 @@ type respEncoder struct {
 	open    string
 	text    strings.Builder
 	think   strings.Builder
+	thinkID string
 	calls   []map[string]any
 	args    []strings.Builder
 	cur     int
@@ -760,8 +882,28 @@ func (e *respEncoder) emit(ev Event) error {
 			"type": "response.output_text.delta", "output_index": e.index, "content_index": 0, "delta": ev.Text,
 		})
 	case evThinkStart:
+		e.thinkID = ev.ID
 		return e.begin("reasoning")
 	case evThink:
+		if len(ev.Sealed) > 0 {
+			if ev.SealedBy != "responses" {
+				return nil
+			}
+			if err := e.ensure(); err != nil {
+				return err
+			}
+			if err := e.endOpen(); err != nil {
+				return err
+			}
+			var item any
+			if err := json.Unmarshal(ev.Sealed, &item); err != nil {
+				return err
+			}
+			e.output = append(e.output, item)
+			return e.event("response.output_item.done", map[string]any{
+				"type": "response.output_item.done", "output_index": len(e.output) - 1, "item": item,
+			})
+		}
 		if ev.Text == "" {
 			return nil
 		}
@@ -800,10 +942,22 @@ func (e *respEncoder) emit(ev Event) error {
 			"type": "response.function_call_arguments.delta", "output_index": idx, "delta": ev.Text,
 		})
 	case evSearch:
+		action := map[string]any{"type": "search", "query": ev.Text}
+		var sources []any
+		for _, h := range ev.Hits {
+			s := map[string]any{"url": h.URL}
+			if h.Title != "" {
+				s["title"] = h.Title
+			}
+			sources = append(sources, s)
+		}
+		if len(sources) > 0 {
+			action["sources"] = sources
+		}
 		return e.event("response.output_item.done", map[string]any{
 			"type": "response.output_item.done", "item": map[string]any{
 				"type": "web_search_call", "status": "completed",
-				"action": map[string]any{"type": "search", "query": ev.Text},
+				"action": action,
 			},
 		})
 	case evImage:
@@ -839,9 +993,13 @@ func (e *respEncoder) begin(kind string) error {
 			"item": map[string]any{"type": "message", "role": "assistant", "status": "in_progress", "content": []any{}},
 		})
 	case "reasoning":
+		item := map[string]any{"type": "reasoning", "summary": []any{}}
+		if e.thinkID != "" {
+			item["id"] = e.thinkID
+		}
 		return e.event("response.output_item.added", map[string]any{
 			"type": "response.output_item.added", "output_index": e.index,
-			"item": map[string]any{"type": "reasoning", "summary": []any{}},
+			"item": item,
 		})
 	}
 	return nil
@@ -860,6 +1018,10 @@ func (e *respEncoder) endOpen() error {
 		}
 	case "reasoning":
 		item := map[string]any{"type": "reasoning", "summary": []any{map[string]any{"type": "summary_text", "text": e.think.String()}}}
+		if e.thinkID != "" {
+			item["id"] = e.thinkID
+			e.thinkID = ""
+		}
 		e.output = append(e.output, item)
 		e.think.Reset()
 		if err := e.event("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": e.index, "item": item}); err != nil {

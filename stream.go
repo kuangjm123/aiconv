@@ -44,6 +44,9 @@ type Event struct {
 	URL       string
 	Index     int
 	HasIndex  bool
+	// Estimated is Anthropic's progress count on an otherwise empty
+	// thinking_delta. Only the Anthropic encoder writes it back.
+	Estimated *int
 }
 
 var errStop = errors.New("aiconv: stop")
@@ -156,6 +159,11 @@ func readStream(p Protocol, r io.Reader, emit func(Event) error) error {
 		err = readNDJSON(r, func(line string) error { return call("", line) })
 	} else {
 		err = readSSE(r, call)
+	}
+	if err == nil && !errors.Is(err, errStop) {
+		if end, ok := d.(interface{ end(func(Event) error) error }); ok {
+			err = end.end(emit)
+		}
 	}
 	if errors.Is(err, errStop) {
 		return nil
@@ -345,6 +353,9 @@ func (c *collector) add(ev Event) {
 		c.reply.Usage.merge(ev.Usage)
 	case evText:
 		c.addText(Text, ev.Text, false)
+		if ev.Signature != "" && len(c.reply.Parts) > 0 {
+			c.reply.Parts[len(c.reply.Parts)-1].Signature = ev.Signature
+		}
 	case evThinkStart:
 		c.fresh = true
 	case evThink:
