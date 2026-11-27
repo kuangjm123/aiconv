@@ -65,13 +65,23 @@ func decodeAnthropicTurn(body []byte) (Turn, error) {
 		}
 	}
 	for i, m := range a.Messages {
-		role := strings.ToLower(m.Role)
-		if role != "assistant" && role != "user" {
-			return Turn{}, fmt.Errorf("aiconv: messages[%d]: unknown role %q", i, m.Role)
-		}
+		role := strings.ToLower(strings.TrimSpace(m.Role))
 		parts, err := anthropicBlocks(m.Content)
 		if err != nil {
 			return Turn{}, fmt.Errorf("aiconv: messages[%d]: %w", i, err)
+		}
+		// Claude Code 2.1.x puts its environment context in a message with
+		// role "system" rather than in the top-level system field. Anthropic's
+		// Messages API accepts it, so treat it as instructions for protocols
+		// that keep system text outside the conversation.
+		if role == "system" || role == "developer" {
+			if text := joinTextParts(parts); text != "" {
+				t.Instructions = append(t.Instructions, Instruction{Role: role, Text: text})
+			}
+			continue
+		}
+		if role != "assistant" && role != "user" {
+			return Turn{}, fmt.Errorf("aiconv: messages[%d]: unknown role %q", i, m.Role)
 		}
 		t.Messages = append(t.Messages, Message{Role: role, Parts: parts})
 	}

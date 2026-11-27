@@ -1,0 +1,15 @@
+event: response.created
+data: {"response":{"id":"287db1c6-067a-44c6-9251-b5836577e69d","model":"deepseek-flash","object":"response","output":[],"status":"in_progress"},"type":"response.created"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"role":"assistant","status":"in_progress","type":"message"},"output_index":0,"type":"response.output_item.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"ok","output_index":0,"type":"response.output_text.delta"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"text":"ok","type":"output_text"}],"role":"assistant","status":"completed","type":"message"},"output_index":0,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"id":"287db1c6-067a-44c6-9251-b5836577e69d","model":"deepseek-flash","object":"response","output":[{"content":[{"text":"ok","type":"output_text"}],"role":"assistant","status":"completed","type":"message"}],"status":"completed","usage":{"input_tokens":11,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":1,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":12}},"type":"response.completed"}
+

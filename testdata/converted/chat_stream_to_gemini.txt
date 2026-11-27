@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"parts":[{"text":"ok"}],"role":"model"}}],"modelVersion":"deepseek-flash","responseId":"287db1c6-067a-44c6-9251-b5836577e69d"}
+
+data: {"candidates":[{"content":{"parts":[],"role":"model"},"finishReason":"STOP"}],"modelVersion":"deepseek-flash","usageMetadata":{"candidatesTokenCount":1,"promptTokenCount":11,"totalTokenCount":12}}
+

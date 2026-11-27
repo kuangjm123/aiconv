@@ -1,0 +1,1 @@
+{"candidates":[{"content":{"parts":[{"text":"ok"}],"role":"model"},"finishReason":"STOP"}],"modelVersion":"deepseek-flash","responseId":"7041949d-4e1d-421e-8c1b-5f7ae4ab64ab","usageMetadata":{"candidatesTokenCount":1,"promptTokenCount":11,"totalTokenCount":12}}

@@ -1,5 +1,3 @@
 *.exe
 *.test
 *.out
-testdata/live/
-testdata/converted/

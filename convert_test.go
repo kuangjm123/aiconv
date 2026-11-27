@@ -19,6 +19,27 @@ func TestPassthroughKeepsUnknownFields(t *testing.T) {
 	}
 }
 
+func TestAnthropicSystemRoleBecomesInstruction(t *testing.T) {
+	body := []byte(`{
+		"model":"claude","max_tokens":16,
+		"system":[{"type":"text","text":"top system"}],
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"hi"}]},
+			{"role":"system","content":[{"type":"text","text":"environment context"}]}
+		]
+	}`)
+	out, err := ConvertRequest(Anthropic, Chat, body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, out, "messages.0.role", "system")
+	eq(t, out, "messages.0.content", "top system")
+	eq(t, out, "messages.1.role", "system")
+	eq(t, out, "messages.1.content", "environment context")
+	eq(t, out, "messages.2.role", "user")
+	eq(t, out, "messages.2.content", "hi")
+}
+
 func TestChatToAnthropicAndResponses(t *testing.T) {
 	body := []byte(`{
 		"model":"gpt-4.1","stream":false,
