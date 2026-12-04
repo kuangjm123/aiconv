@@ -2,8 +2,10 @@ package aiconv
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -125,6 +127,44 @@ func decodeToolChoice(raw json.RawMessage) string {
 	return ""
 }
 
+func firstRaw(a, b json.RawMessage) json.RawMessage {
+	if !blank(a) {
+		return a
+	}
+	return b
+}
+
+// objectSchema makes a tool input schema acceptable to Anthropic and Gemini,
+// which expect an object at the root. Empty schemas get an empty properties
+// block; non-object roots keep their keywords and are marked object.
+func objectSchema(raw json.RawMessage) json.RawMessage {
+	raw = bytesTrim(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	if typ, _ := asString(m["type"]); typ != "object" {
+		m["type"] = json.RawMessage(`"object"`)
+	}
+	if _, ok := m["properties"]; !ok {
+		if _, one := m["oneOf"]; !one {
+			if _, anyOf := m["anyOf"]; !anyOf {
+				if _, ref := m["$ref"]; !ref {
+					m["properties"] = json.RawMessage(`{}`)
+				}
+			}
+		}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	return b
+}
+
 func rawObject(raw json.RawMessage) (map[string]json.RawMessage, error) {
 	if blank(raw) {
 		return nil, nil
@@ -158,22 +198,68 @@ func putRaw(m map[string]any, k string, raw json.RawMessage) {
 	}
 }
 
-func anthID(id string) string {
+// anthOutID maps an arbitrary tool ID to Anthropic's [A-Za-z0-9_-] alphabet.
+// Unsafe IDs become mp_<base64url>, which anthInID reverses. The mp_ prefix is
+// itself legal, so an input that already looks like an encoded ID decodes.
+func anthOutID(id string) string {
 	if id == "" {
 		return "toolu_" + newID()
 	}
-	var b strings.Builder
-	for _, r := range id {
-		if r <= unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-') {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
+	// mp_ itself is a legal prefix, so an ID that already starts with it is
+	// encoded too; this makes our own round trips unambiguous.
+	if anthIDSafe(id) && !strings.HasPrefix(id, "mp_") {
+		return id
+	}
+	return "mp_" + base64.RawURLEncoding.EncodeToString([]byte(id))
+}
+
+func anthInID(id string) string {
+	if s, ok := strings.CutPrefix(id, "mp_"); ok {
+		if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+			return string(b)
 		}
 	}
-	if b.Len() == 0 {
-		return "toolu_" + newID()
+	return id
+}
+
+func anthIDSafe(id string) bool {
+	if id == "" {
+		return false
 	}
-	return b.String()
+	for _, r := range id {
+		if r > unicode.MaxASCII || !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func asInt(raw json.RawMessage) int {
+	s := rawString(raw)
+	if s == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+// rawString reads a JSON string, number, or bool as text.
+func rawString(raw json.RawMessage) string {
+	if blank(raw) {
+		return ""
+	}
+	if s, ok := asString(raw); ok {
+		return s
+	}
+	var n json.Number
+	if json.Unmarshal(raw, &n) == nil {
+		return n.String()
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return strconv.FormatBool(b)
+	}
+	return ""
 }
 
 func callID(id string) string {

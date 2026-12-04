@@ -19,5 +19,5 @@ func ExampleConvertRequest() {
 	}
 	fmt.Printf("%s\n", out)
 	// Output:
-	// {"max_tokens":4096,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"gpt-4.1","stream":false,"system":"be brief"}
+	// {"max_tokens":16384,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"gpt-4.1","stream":false,"system":"be brief"}
 }

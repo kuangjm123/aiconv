@@ -68,22 +68,28 @@ func TestChatToAnthropicAndResponses(t *testing.T) {
 	}
 	eq(t, anth, "system", "sys\n\ndev")
 	eq(t, anth, "max_tokens", 100)
-	eq(t, anth, "temperature", 0.2)
 	eq(t, anth, "output_config.effort", "high")
 	eq(t, anth, "messages.0.role", "user")
 	eq(t, anth, "messages.0.content.1.type", "image")
 	eq(t, anth, "messages.0.content.1.source.data", "AAAA")
-	eq(t, anth, "messages.1.content.0.type", "thinking")
-	eq(t, anth, "messages.1.content.0.thinking", "think")
-	eq(t, anth, "messages.1.content.1.type", "tool_use")
-	eq(t, anth, "messages.1.content.1.input.q", "a")
+	// Thinking requested only by effort is not replayed into Anthropic
+	// history. Request-side thinking needs an Anthropic signature or an
+	// explicit replay option.
+	eq(t, anth, "messages.1.content.0.type", "tool_use")
+	eq(t, anth, "messages.1.content.0.input.q", "a")
 	eq(t, anth, "messages.2.content.0.type", "tool_result")
 	eq(t, anth, "messages.2.content.0.content", "yes")
 	eq(t, anth, "tool_choice.type", "tool")
 	eq(t, anth, "tool_choice.name", "lookup")
 	eq(t, anth, "tool_choice.disable_parallel_tool_use", true)
 	eq(t, anth, "tools.0.input_schema.type", "object")
-	if bytes.Contains(anth, []byte(`"thinking":`)) && bytes.Contains(anth, []byte("budget_tokens")) {
+	if _, ok := dig(t, anth, "temperature"); ok {
+		t.Fatalf("thinking request kept temperature:\n%s", anth)
+	}
+	if _, ok := dig(t, anth, "top_p"); ok {
+		t.Fatalf("thinking request kept top_p:\n%s", anth)
+	}
+	if bytes.Contains(anth, []byte("budget_tokens")) {
 		t.Fatalf("effort was turned into a made-up budget:\n%s", anth)
 	}
 
@@ -91,9 +97,10 @@ func TestChatToAnthropicAndResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eq(t, resp, "instructions", "sys")
-	eq(t, resp, "input.0.role", "developer")
-	eq(t, resp, "input.0.content.0.text", "dev")
+	eq(t, resp, "instructions", "sys\n\ndev")
+	if role, ok := dig(t, resp, "input.0.role"); ok && role == "developer" {
+		t.Fatalf("chat developer leaked to responses:\n%s", resp)
+	}
 	eq(t, resp, "store", false)
 	eq(t, resp, "max_output_tokens", 100)
 	eq(t, resp, "reasoning.effort", "high")
@@ -234,12 +241,19 @@ func TestOllamaIsFirstClass(t *testing.T) {
 		t.Fatal(err)
 	}
 	eq(t, out, "max_tokens", 20)
-	eq(t, out, "temperature", 0.2)
 	eq(t, out, "output_config.effort", "high")
 	eq(t, out, "messages.0.content.1.source.media_type", "image/png")
-	eq(t, out, "messages.1.content.0.thinking", "hmm")
-	eq(t, out, "messages.1.content.1.name", "lookup")
+	// Unsigned Ollama thinking is not replayed into Anthropic history.
+	eq(t, out, "messages.1.content.0.type", "tool_use")
+	eq(t, out, "messages.1.content.0.name", "lookup")
 	eq(t, out, "messages.2.content.0.content", "yes")
+	// A history with a call but no declared tools gets a stub and
+	// tool_choice none, which Anthropic requires.
+	eq(t, out, "tool_choice.type", "none")
+	eq(t, out, "tools.0.name", "lookup")
+	if _, ok := dig(t, out, "temperature"); ok {
+		t.Fatalf("thinking request kept temperature:\n%s", out)
+	}
 	if bytes.Contains(out, []byte("num_ctx")) {
 		t.Fatalf("runner option leaked:\n%s", out)
 	}

@@ -3,6 +3,7 @@ package aiconv
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 )
 
@@ -30,9 +31,18 @@ type Options struct {
 	// OllamaGenerate writes Ollama's /api/generate shape: prompt and response,
 	// rather than /api/chat's messages.
 	OllamaGenerate bool
+	// AnthropicReplayThinking writes unsigned thinking blocks into an Anthropic
+	// request history. The default drops them because Anthropic rejects
+	// thinking text without a signature unless the upstream explicitly asks
+	// for replay (for example DeepSeek's Anthropic endpoint).
+	AnthropicReplayThinking bool
 }
 
 func (o *Options) rejectTemp() bool { return o != nil && o.RejectTemperature }
+
+func (o *Options) replayThinking() bool {
+	return o != nil && o.AnthropicReplayThinking
+}
 
 func (o *Options) mediaError() bool { return o != nil && o.Media == MediaError }
 
@@ -46,10 +56,15 @@ func (o *Options) model(fallback string) string {
 }
 
 // WireError is a vendor error object. It is not returned as a reply.
+// Type, Code, and Status keep the fields the source protocol reported. Said is
+// the original error object when the source gave one.
 type WireError struct {
 	Protocol Protocol
 	Type     string
+	Code     string
+	Status   int
 	Message  string
+	Said     json.RawMessage
 }
 
 func (e *WireError) Error() string {

@@ -29,15 +29,23 @@ const (
 
 // Event is one step of a streaming reply in the intermediate form.
 type Event struct {
-	Kind      EventKind
-	Text      string
-	ID        string
-	Name      string
+	Kind EventKind
+	Text string
+	ID   string
+	Name string
+	// ToolKind and Namespace let a Responses encoder restore custom,
+	// namespace, and tool_search calls while streaming. Other encoders ignore
+	// them.
+	ToolKind  string
+	Namespace string
 	Model     string
 	Stop      string
 	Usage     Usage
 	Hits      []Hit
 	Signature string
+	// SignedBy is "anthropic" or "gemini" for Signature; an encoder only
+	// writes back its own protocol's signature.
+	SignedBy  string
 	Sealed    json.RawMessage
 	SealedBy  string
 	MediaType string
@@ -47,6 +55,16 @@ type Event struct {
 	// Estimated is Anthropic's progress count on an otherwise empty
 	// thinking_delta. Only the Anthropic encoder writes it back.
 	Estimated *int
+	// Error fidelity. Code, Status, and Said come from the source error
+	// object; encoders use them where the target has room and ignore them
+	// elsewhere.
+	Code      string
+	Status    int
+	RequestID string
+	Said      json.RawMessage
+	// SafeguardResults and StopDetails are Anthropic-only.
+	SafeguardResults json.RawMessage
+	StopDetails      json.RawMessage
 }
 
 var errStop = errors.New("aiconv: stop")
@@ -73,7 +91,7 @@ func ConvertStream(from, to Protocol, src io.Reader, dst io.Writer, opt *Options
 	var fail error
 	err = readStream(fp, src, func(ev Event) error {
 		if ev.Kind == evError && ev.Text != "" {
-			fail = fmt.Errorf("aiconv: %s", ev.Text)
+			fail = streamWireError(fp, ev)
 			if said {
 				_ = enc.emit(ev)
 			}
@@ -94,6 +112,13 @@ func ConvertStream(from, to Protocol, src io.Reader, dst io.Writer, opt *Options
 		return fmt.Errorf("aiconv: empty reply")
 	}
 	return enc.finish()
+}
+
+func streamWireError(p Protocol, ev Event) error {
+	return &WireError{
+		Protocol: p, Type: ev.Code, Code: ev.Code, Status: ev.Status,
+		Message: ev.Text, Said: ev.Said,
+	}
 }
 
 func says(ev Event) bool {
@@ -320,7 +345,7 @@ func collectReply(p Protocol, body []byte) (Reply, error) {
 	var fail error
 	err := readStream(p, bytes.NewReader(body), func(ev Event) error {
 		if ev.Kind == evError && ev.Text != "" {
-			fail = fmt.Errorf("aiconv: %s", ev.Text)
+			fail = streamWireError(p, ev)
 			return errStop
 		}
 		if says(ev) {
@@ -353,8 +378,9 @@ func (c *collector) add(ev Event) {
 		c.reply.Usage.merge(ev.Usage)
 	case evText:
 		c.addText(Text, ev.Text, false)
-		if ev.Signature != "" && len(c.reply.Parts) > 0 {
+		if (ev.Signature != "" || ev.SignedBy != "") && len(c.reply.Parts) > 0 {
 			c.reply.Parts[len(c.reply.Parts)-1].Signature = ev.Signature
+			c.reply.Parts[len(c.reply.Parts)-1].SignedBy = ev.SignedBy
 		}
 	case evThinkStart:
 		c.fresh = true
@@ -366,8 +392,9 @@ func (c *collector) add(ev Event) {
 		}
 		c.addText(Thinking, ev.Text, c.fresh)
 		c.fresh = false
-		if ev.Signature != "" && len(c.reply.Parts) > 0 {
+		if (ev.Signature != "" || ev.SignedBy != "") && len(c.reply.Parts) > 0 {
 			c.reply.Parts[len(c.reply.Parts)-1].Signature = ev.Signature
+			c.reply.Parts[len(c.reply.Parts)-1].SignedBy = ev.SignedBy
 		}
 	case evToolStart:
 		tb := c.tool(ev)
@@ -377,8 +404,9 @@ func (c *collector) add(ev Event) {
 		if ev.Name != "" {
 			c.reply.Parts[tb.part].Name = ev.Name
 		}
-		if ev.Signature != "" {
+		if ev.Signature != "" || ev.SignedBy != "" {
 			c.reply.Parts[tb.part].Signature = ev.Signature
+			c.reply.Parts[tb.part].SignedBy = ev.SignedBy
 		}
 	case evToolArgs:
 		tb := c.tool(ev)
@@ -393,6 +421,9 @@ func (c *collector) add(ev Event) {
 		if ev.Stop != "" {
 			c.reply.Stop = ev.Stop
 		}
+	case evError:
+		// collectReply returns errors before adding them. An error event with
+		// no text carries nothing to collect.
 	}
 }
 

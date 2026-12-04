@@ -7,18 +7,21 @@ import (
 )
 
 type respItem struct {
-	Type      string          `json:"type"`
-	Role      string          `json:"role"`
-	Content   json.RawMessage `json:"content"`
-	CallID    string          `json:"call_id"`
-	Name      string          `json:"name"`
-	Arguments string          `json:"arguments"`
-	Output    json.RawMessage `json:"output"`
-	Summary   json.RawMessage `json:"summary"`
-	Encrypted string          `json:"encrypted_content"`
-	Status    string          `json:"status"`
-	ID        string          `json:"id"`
-	Action    json.RawMessage `json:"action"`
+	Type            string          `json:"type"`
+	Role            string          `json:"role"`
+	Content         json.RawMessage `json:"content"`
+	CallID          string          `json:"call_id"`
+	Name            string          `json:"name"`
+	Namespace       string          `json:"namespace"`
+	Arguments       string          `json:"arguments"`
+	Input           string          `json:"input"`
+	Output          json.RawMessage `json:"output"`
+	Summary         json.RawMessage `json:"summary"`
+	Encrypted       string          `json:"encrypted_content"`
+	Status          string          `json:"status"`
+	ID              string          `json:"id"`
+	Action          json.RawMessage `json:"action"`
+	AdditionalTools json.RawMessage `json:"additional_tools"`
 }
 
 func decodeResponsesTurn(body []byte) (Turn, error) {
@@ -39,6 +42,7 @@ func decodeResponsesTurn(body []byte) (Turn, error) {
 		Include         []string          `json:"include"`
 		ClientMetadata  json.RawMessage   `json:"client_metadata"`
 		Parallel        *bool             `json:"parallel_tool_calls"`
+		AccessPrograms  json.RawMessage   `json:"access_programs"`
 	}
 	if err := json.Unmarshal(body, &c); err != nil {
 		return Turn{}, fmt.Errorf("aiconv: invalid responses request: %w", err)
@@ -48,7 +52,11 @@ func decodeResponsesTurn(body []byte) (Turn, error) {
 		Temperature: c.Temperature, TopP: c.TopP, ServiceTier: c.ServiceTier,
 		CacheKey: c.PromptCacheKey, Parallel: c.Parallel,
 		ToolChoice: decodeToolChoice(c.ToolChoice),
-		Native:     Native{Responses: ResponsesNative{Include: c.Include, ClientMetadata: c.ClientMetadata}},
+		Native: Native{Responses: ResponsesNative{
+			Include: c.Include, ClientMetadata: c.ClientMetadata,
+			AccessPrograms: c.AccessPrograms,
+			Tools:          map[string]ResponsesToolMeta{},
+		}},
 	}
 	if s, ok := asString(c.Instructions); ok && s != "" {
 		t.Instructions = append(t.Instructions, Instruction{Role: "system", Text: s})
@@ -60,28 +68,167 @@ func decodeResponsesTurn(body []byte) (Turn, error) {
 	}
 	for _, raw := range c.Tools {
 		var tool struct {
-			Type        string          `json:"type"`
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			Parameters  json.RawMessage `json:"parameters"`
-			Strict      bool            `json:"strict"`
+			Type         string            `json:"type"`
+			Name         string            `json:"name"`
+			Description  string            `json:"description"`
+			Parameters   json.RawMessage   `json:"parameters"`
+			Strict       bool              `json:"strict"`
+			Format       json.RawMessage   `json:"format"`
+			Execution    string            `json:"execution"`
+			DeferLoading bool              `json:"defer_loading"`
+			ExternalWeb  json.RawMessage   `json:"external_web_access"`
+			Tools        []json.RawMessage `json:"tools"`
 		}
 		if json.Unmarshal(raw, &tool) != nil {
 			continue
 		}
-		if strings.HasPrefix(tool.Type, "web_search") {
+		switch {
+		case strings.HasPrefix(tool.Type, "web_search"):
 			t.WebSearch = true
-			continue
+			if !blank(tool.ExternalWeb) {
+				t.Native.Responses.WebAccess = tool.ExternalWeb
+			}
+		case tool.Type == "function" || tool.Type == "":
+			if tool.Name == "" {
+				continue
+			}
+			t.Tools = append(t.Tools, Tool{
+				Name: tool.Name, Description: tool.Description, Schema: tool.Parameters,
+				Strict: tool.Strict, Deferred: tool.DeferLoading,
+			})
+			t.recordToolMeta(tool.Name, ResponsesToolMeta{Kind: "function"})
+		case tool.Type == "custom":
+			if tool.Name == "" {
+				continue
+			}
+			t.Tools = append(t.Tools, Tool{
+				Name: tool.Name, Description: tool.Description, Schema: customInputSchema(),
+				Deferred: tool.DeferLoading,
+			})
+			t.recordToolMeta(tool.Name, ResponsesToolMeta{Kind: "custom", Format: tool.Format})
+		case tool.Type == "namespace":
+			if tool.Name == "" {
+				continue
+			}
+			t.readResponsesNamespace(tool.Name, tool.Tools, tool.DeferLoading)
+		case tool.Type == "tool_search":
+			t.Tools = append(t.Tools, Tool{Name: "tool_search", Deferred: tool.DeferLoading})
+			t.recordToolMeta("tool_search", ResponsesToolMeta{Kind: "tool_search", Execution: tool.Execution})
+		default:
+			// Unknown tool types are skipped rather than failing the request.
 		}
-		if tool.Type != "" && tool.Type != "function" {
-			continue
-		}
-		if tool.Name == "" {
-			continue
-		}
-		t.Tools = append(t.Tools, Tool{Name: tool.Name, Description: tool.Description, Schema: tool.Parameters, Strict: tool.Strict})
 	}
+	filterResponsesTools(&t, c.ToolChoice)
 	return t, nil
+}
+
+// customInputSchema is the plain function shape a Responses custom tool takes
+// when it crosses into Chat, Anthropic, or Gemini.
+func customInputSchema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`)
+}
+
+func (t *Turn) recordToolMeta(name string, meta ResponsesToolMeta) {
+	if t.Native.Responses.Tools == nil {
+		t.Native.Responses.Tools = map[string]ResponsesToolMeta{}
+	}
+	t.Native.Responses.Tools[name] = meta
+	for _, n := range t.Native.Responses.ToolOrder {
+		if n == name {
+			return
+		}
+	}
+	t.Native.Responses.ToolOrder = append(t.Native.Responses.ToolOrder, name)
+}
+
+func (t *Turn) readResponsesNamespace(ns string, raws []json.RawMessage, deferred bool) {
+	for _, raw := range raws {
+		var inner struct {
+			Type        string          `json:"type"`
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
+			Format      json.RawMessage `json:"format"`
+		}
+		if json.Unmarshal(raw, &inner) != nil || inner.Name == "" {
+			continue
+		}
+		flat := ns + "__" + inner.Name
+		meta := ResponsesToolMeta{Kind: "function", Namespace: ns, InnerName: inner.Name}
+		schema := inner.Parameters
+		if inner.Type == "custom" {
+			meta.Kind = "custom"
+			meta.Format = inner.Format
+			schema = customInputSchema()
+		}
+		t.Tools = append(t.Tools, Tool{
+			Name: flat, Description: inner.Description, Schema: schema, Deferred: deferred,
+		})
+		t.recordToolMeta(flat, meta)
+	}
+}
+
+// filterResponsesTools applies tool_choice.allowed_tools. Responses only uses
+// it to narrow tools and pick auto/required; it is not rebuilt on the way back.
+func filterResponsesTools(t *Turn, raw json.RawMessage) {
+	names, choice, ok := decodeResponsesAllowed(raw)
+	if !ok {
+		return
+	}
+	if len(names) > 0 {
+		allowed := map[string]bool{}
+		for _, n := range names {
+			allowed[n] = true
+		}
+		kept := t.Tools[:0]
+		for _, tool := range t.Tools {
+			if allowed[tool.Name] {
+				kept = append(kept, tool)
+			}
+		}
+		t.Tools = kept
+	}
+	t.ToolChoice = choice
+}
+
+func decodeResponsesAllowed(raw json.RawMessage) ([]string, string, bool) {
+	var o struct {
+		Type  string            `json:"type"`
+		Mode  string            `json:"mode"`
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(raw, &o) != nil || o.Type != "allowed_tools" {
+		return nil, "", false
+	}
+	var names []string
+	for _, raw := range o.Tools {
+		if s, ok := asString(raw); ok && s != "" {
+			names = append(names, s)
+			continue
+		}
+		var one struct {
+			Name     string `json:"name"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &one) == nil {
+			if one.Name != "" {
+				names = append(names, one.Name)
+			} else if one.Function.Name != "" {
+				names = append(names, one.Function.Name)
+			}
+		}
+	}
+	choice := "auto"
+	if strings.EqualFold(o.Mode, "required") {
+		choice = "required"
+	}
+	return names, choice, true
+}
+
+func systemReminder(s string) string {
+	return "<system-reminder>\n" + s + "\n</system-reminder>"
 }
 
 func (t *Turn) addResponsesInput(raw json.RawMessage) error {
@@ -115,6 +262,7 @@ func (t *Turn) addResponsesInput(raw json.RawMessage) error {
 		}
 		cur.Parts = append(cur.Parts, parts...)
 	}
+	seenAssistant := false
 	for i, raw := range items {
 		if s, ok := asString(raw); ok {
 			add("user", Part{Kind: Text, Text: s})
@@ -134,23 +282,62 @@ func (t *Turn) addResponsesInput(raw json.RawMessage) error {
 			switch role {
 			case "system", "developer":
 				flush()
-				t.Instructions = append(t.Instructions, Instruction{Role: role, Text: responseText(item.Content)})
+				text := joinBlockText(responseContent(item.Content, false))
+				if text == "" {
+					text = responseText(item.Content)
+				}
+				if seenAssistant {
+					add("user", Part{Kind: Text, Text: systemReminder(text)})
+				} else {
+					t.Instructions = append(t.Instructions, Instruction{Role: role, Text: text})
+				}
 			case "assistant":
+				seenAssistant = true
 				add("assistant", responseContent(item.Content, true)...)
 			default:
 				add("user", responseContent(item.Content, false)...)
 			}
 		case "reasoning":
+			seenAssistant = true
 			add("assistant", responseReasoning(raw, item))
-		case "function_call", "custom_tool_call":
-			add("assistant", Part{Kind: ToolCall, ID: item.CallID, Name: item.Name, Args: parseArgs(item.Arguments)})
-		case "function_call_output", "custom_tool_call_output":
-			text, images := responseOutput(item.Output)
-			add("user", Part{Kind: ToolResult, CallID: item.CallID, Text: text, Images: images})
+		case "function_call":
+			name := item.Name
+			if item.Namespace != "" {
+				name = item.Namespace + "__" + item.Name
+			}
+			seenAssistant = true
+			add("assistant", Part{Kind: ToolCall, ID: item.CallID, Name: name, Args: parseArgs(item.Arguments)})
+		case "custom_tool_call":
+			seenAssistant = true
+			args := parseArgs(item.Arguments)
+			if item.Input != "" {
+				args = argsObject(json.RawMessage(`{}`))
+				b, _ := json.Marshal(map[string]string{"input": item.Input})
+				args = b
+			}
+			add("assistant", Part{Kind: ToolCall, ID: item.CallID, Name: item.Name, Args: args})
+		case "tool_search_call":
+			seenAssistant = true
+			args := parseArgs(item.Arguments)
+			if blank(json.RawMessage(item.Arguments)) && !blank(item.Action) {
+				args = argsObject(item.Action)
+			}
+			add("assistant", Part{Kind: ToolCall, ID: item.CallID, Name: "tool_search", Args: args})
+		case "function_call_output", "custom_tool_call_output", "tool_search_output":
+			text, images, loads := responseOutput(item.Output, item.AdditionalTools)
+			add("user", Part{Kind: ToolResult, CallID: item.CallID, Text: text, Images: images, Loads: loads})
 		case "web_search_call":
+			seenAssistant = true
 			add("assistant", responseSearch(item))
 		default:
-			return fmt.Errorf("aiconv: input[%d]: unknown item %q", i, item.Type)
+			// Responses grows new item types. Keep anything that carries text
+			// as an assistant message instead of failing the whole request.
+			if parts := responseContent(item.Content, true); len(parts) > 0 {
+				seenAssistant = true
+				add("assistant", parts...)
+			} else if text := responseText(item.Output); text != "" {
+				add("user", Part{Kind: Text, Text: text})
+			}
 		}
 	}
 	flush()
@@ -232,9 +419,27 @@ func responseReasoning(raw json.RawMessage, item respItem) Part {
 	return p
 }
 
-func responseOutput(raw json.RawMessage) (string, []Part) {
+func responseOutput(raw, additional json.RawMessage) (string, []Part, []string) {
+	var loads []string
+	if !blank(additional) {
+		var names []string
+		if json.Unmarshal(additional, &names) == nil {
+			loads = names
+		} else {
+			var items []struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(additional, &items) == nil {
+				for _, it := range items {
+					if it.Name != "" {
+						loads = append(loads, it.Name)
+					}
+				}
+			}
+		}
+	}
 	if s, ok := asString(raw); ok {
-		return s, nil
+		return s, nil, loads
 	}
 	parts := responseContent(raw, false)
 	var b strings.Builder
@@ -246,7 +451,7 @@ func responseOutput(raw json.RawMessage) (string, []Part) {
 			b.WriteString(p.Text)
 		}
 	}
-	return b.String(), images
+	return b.String(), images, loads
 }
 
 func responseSearch(item respItem) Part {
@@ -333,7 +538,7 @@ func encodeResponsesTurn(t Turn, opt *Options) ([]byte, error) {
 		}
 	}
 	for _, m := range t.Messages {
-		items, err := responsesItems(m, opt)
+		items, err := responsesItems(t, m, opt)
 		if err != nil {
 			return nil, err
 		}
@@ -370,6 +575,7 @@ func encodeResponsesTurn(t Turn, opt *Options) ([]byte, error) {
 		out["include"] = t.Native.Responses.Include
 	}
 	putRaw(out, "client_metadata", t.Native.Responses.ClientMetadata)
+	putRaw(out, "access_programs", t.Native.Responses.AccessPrograms)
 	if text := responsesText(t); text != nil {
 		out["text"] = text
 	}
@@ -399,20 +605,95 @@ func responsesTools(t Turn) []any {
 		return nil
 	}
 	var out []any
-	for _, tool := range t.Tools {
-		item := map[string]any{"type": "function", "name": tool.Name, "description": tool.Description}
-		if len(bytesTrim(tool.Schema)) > 0 {
-			item["parameters"] = tool.Schema
+	groups := map[string]map[string]any{}
+	for _, tool := range orderedTools(t) {
+		meta, ok := t.Native.Responses.Tools[tool.Name]
+		if !ok {
+			meta.Kind = "function"
 		}
-		if tool.Strict {
-			item["strict"] = true
+		if meta.Namespace != "" {
+			g := groups[meta.Namespace]
+			if g == nil {
+				g = map[string]any{"type": "namespace", "name": meta.Namespace, "tools": []any{}}
+				groups[meta.Namespace] = g
+				out = append(out, g)
+			}
+			g["tools"] = append(g["tools"].([]any), responsesToolItem(tool, meta))
+			continue
+		}
+		switch meta.Kind {
+		case "tool_search":
+			exec := meta.Execution
+			if exec == "" {
+				exec = "client"
+			}
+			out = append(out, map[string]any{"type": "tool_search", "execution": exec})
+		default:
+			out = append(out, responsesToolItem(tool, meta))
+		}
+	}
+	if t.WebSearch {
+		item := map[string]any{"type": "web_search"}
+		if !blank(t.Native.Responses.WebAccess) {
+			var v any
+			if json.Unmarshal(t.Native.Responses.WebAccess, &v) == nil {
+				item["external_web_access"] = v
+			}
 		}
 		out = append(out, item)
 	}
-	if t.WebSearch {
-		out = append(out, map[string]any{"type": "web_search"})
+	return out
+}
+
+func orderedTools(t Turn) []Tool {
+	if len(t.Native.Responses.ToolOrder) == 0 {
+		return t.Tools
+	}
+	byName := map[string]Tool{}
+	for _, tool := range t.Tools {
+		byName[tool.Name] = tool
+	}
+	out := make([]Tool, 0, len(t.Tools))
+	seen := map[string]bool{}
+	for _, name := range t.Native.Responses.ToolOrder {
+		if tool, ok := byName[name]; ok && !seen[name] {
+			out = append(out, tool)
+			seen[name] = true
+		}
+	}
+	for _, tool := range t.Tools {
+		if !seen[tool.Name] {
+			out = append(out, tool)
+		}
 	}
 	return out
+}
+
+func responsesToolItem(tool Tool, meta ResponsesToolMeta) map[string]any {
+	name := tool.Name
+	if meta.InnerName != "" {
+		name = meta.InnerName
+	}
+	if meta.Kind == "custom" {
+		item := map[string]any{"type": "custom", "name": name, "description": tool.Description}
+		if !blank(meta.Format) {
+			var v any
+			if json.Unmarshal(meta.Format, &v) == nil {
+				item["format"] = v
+			} else {
+				item["format"] = meta.Format
+			}
+		}
+		return item
+	}
+	item := map[string]any{"type": "function", "name": name, "description": tool.Description}
+	if len(bytesTrim(tool.Schema)) > 0 {
+		item["parameters"] = tool.Schema
+	}
+	// Responses always writes strict; Chat is the one that only writes it when
+	// the client said so.
+	item["strict"] = tool.Strict
+	return item
 }
 
 func responsesChoice(choice string) any {
@@ -460,7 +741,7 @@ func responsesText(t Turn) map[string]any {
 	return text
 }
 
-func responsesItems(m Message, opt *Options) ([]any, error) {
+func responsesItems(t Turn, m Message, opt *Options) ([]any, error) {
 	role := m.Role
 	if role != "assistant" {
 		role = "user"
@@ -488,7 +769,7 @@ func responsesItems(m Message, opt *Options) ([]any, error) {
 			flush()
 			items = append(items, map[string]any{
 				"type": "web_search_call", "status": "completed",
-				"action": map[string]any{"type": "search", "query": p.Text},
+				"action": searchAction(p.Text, p.Hits),
 			})
 			if note := searchText(p); role == "assistant" {
 				content = append(content, map[string]any{"type": "output_text", "text": note})
@@ -532,9 +813,7 @@ func responsesItems(m Message, opt *Options) ([]any, error) {
 			}
 		case ToolCall:
 			flush()
-			items = append(items, map[string]any{
-				"type": "function_call", "call_id": callID(p.ID), "name": p.Name, "arguments": argsString(p.Args),
-			})
+			items = append(items, responsesCallItem(t, p))
 		case ToolResult:
 			flush()
 			var output any = p.Text
@@ -551,11 +830,78 @@ func responsesItems(m Message, opt *Options) ([]any, error) {
 				}
 				output = blocks
 			}
-			items = append(items, map[string]any{"type": "function_call_output", "call_id": callID(p.CallID), "output": output})
+			typ := "function_call_output"
+			if meta, ok := t.Native.Responses.Tools[p.Name]; ok {
+				switch meta.Kind {
+				case "custom":
+					typ = "custom_tool_call_output"
+				case "tool_search":
+					typ = "tool_search_output"
+				}
+			}
+			item := map[string]any{"type": typ, "call_id": callID(p.CallID), "output": output}
+			if len(p.Loads) > 0 {
+				item["additional_tools"] = p.Loads
+			}
+			items = append(items, item)
 		}
 	}
 	flush()
 	return items, nil
+}
+
+func searchAction(query string, hits []Hit) map[string]any {
+	action := map[string]any{"type": "search", "query": query}
+	var sources []any
+	for _, h := range hits {
+		s := map[string]any{"url": h.URL}
+		if h.Title != "" {
+			s["title"] = h.Title
+		}
+		sources = append(sources, s)
+	}
+	if len(sources) > 0 {
+		action["sources"] = sources
+	}
+	return action
+}
+
+// responsesCallItem restores the Responses tool kind a flattened call came
+// from. A plain function_call is unchanged.
+func responsesCallItem(t Turn, p Part) map[string]any {
+	meta, ok := t.Native.Responses.Tools[p.Name]
+	if ok && meta.Namespace != "" {
+		return map[string]any{
+			"type": "function_call", "call_id": callID(p.ID), "name": meta.InnerName,
+			"namespace": meta.Namespace, "arguments": argsString(p.Args),
+			"encrypted_function_args": []any{},
+		}
+	}
+	if ok && meta.Kind == "custom" {
+		return map[string]any{
+			"type": "custom_tool_call", "call_id": callID(p.ID), "name": p.Name,
+			"input": argsInput(p.Args),
+		}
+	}
+	if ok && meta.Kind == "tool_search" {
+		return map[string]any{
+			"type": "tool_search_call", "call_id": callID(p.ID), "arguments": argsString(p.Args),
+		}
+	}
+	return map[string]any{
+		"type": "function_call", "call_id": callID(p.ID), "name": p.Name, "arguments": argsString(p.Args),
+	}
+}
+
+// argsInput pulls a custom tool's free-form input back out of the IR object.
+func argsInput(raw json.RawMessage) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) == nil {
+		if s, ok := asString(m["input"]); ok {
+			return s
+		}
+	}
+	return argsString(raw)
 }
 
 func decodeResponsesReply(body []byte) (Reply, error) {
@@ -592,7 +938,7 @@ func decodeResponsesReply(body []byte) (Reply, error) {
 }
 
 func encodeResponsesReply(r Reply, opt *Options) ([]byte, error) {
-	items, err := responsesItems(Message{Role: "assistant", Parts: r.Parts}, opt)
+	items, err := responsesItems(Turn{}, Message{Role: "assistant", Parts: r.Parts}, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -633,8 +979,10 @@ type respDecoder struct {
 // respPend is a function call whose deltas arrived before its turn; its
 // start and arguments wait until the call before it has finished.
 type respPend struct {
-	id, name string
-	args     strings.Builder
+	id, name  string
+	kind      string
+	namespace string
+	args      strings.Builder
 }
 
 func (d *respDecoder) consume(event, data string, emit func(Event) error) error {
@@ -642,6 +990,7 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		Type        string          `json:"type"`
 		Delta       string          `json:"delta"`
 		Arguments   string          `json:"arguments"`
+		Input       string          `json:"input"`
 		Response    json.RawMessage `json:"response"`
 		Item        respItem        `json:"item"`
 		Error       json.RawMessage `json:"error"`
@@ -656,7 +1005,7 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		typ = event
 	}
 	if typ == "error" || !blank(ev.Error) {
-		return emit(Event{Kind: evError, Text: wireText(ev.Error)})
+		return emit(eventError(ev.Error))
 	}
 	if !d.init {
 		d.init = true
@@ -687,25 +1036,41 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		return emit(Event{Kind: evThink, Text: ev.Delta})
 	case typ == "response.output_item.added" && (ev.Item.Type == "reasoning"):
 		return emit(Event{Kind: evThinkStart, ID: ev.Item.ID})
-	case typ == "response.output_item.added" && (ev.Item.Type == "function_call" || ev.Item.Type == "custom_tool_call"):
+	case typ == "response.output_item.added" && (ev.Item.Type == "function_call" || ev.Item.Type == "custom_tool_call" || ev.Item.Type == "tool_search_call"):
 		d.saw = true
 		d.hasCall = true
+		name := ev.Item.Name
+		kind := "function"
+		switch ev.Item.Type {
+		case "custom_tool_call":
+			kind = "custom"
+		case "tool_search_call":
+			kind = "tool_search"
+			if name == "" {
+				name = "tool_search"
+			}
+		}
 		if d.live == -1 {
 			d.live = ev.OutputIndex
-			return emit(Event{Kind: evToolStart, Index: ev.OutputIndex, HasIndex: true, ID: ev.Item.CallID, Name: ev.Item.Name})
+			return emit(Event{Kind: evToolStart, Index: ev.OutputIndex, HasIndex: true, ID: ev.Item.CallID, Name: name, ToolKind: kind, Namespace: ev.Item.Namespace})
 		}
-		d.holdCall(ev.OutputIndex, ev.Item.CallID, ev.Item.Name)
-	case typ == "response.function_call_arguments.delta":
+		p := d.holdCall(ev.OutputIndex, ev.Item.CallID, name)
+		p.kind, p.namespace = kind, ev.Item.Namespace
+	case typ == "response.function_call_arguments.delta" || typ == "response.custom_tool_call_input.delta" || typ == "response.tool_search_call.arguments.delta":
 		d.saw = true
 		if ev.OutputIndex == d.live {
 			return emit(Event{Kind: evToolArgs, Index: ev.OutputIndex, HasIndex: true, Text: ev.Delta})
 		}
 		d.holdCall(ev.OutputIndex, "", "").args.WriteString(ev.Delta)
-	case typ == "response.function_call_arguments.done":
-		if ev.OutputIndex != d.live && ev.Arguments != "" {
+	case typ == "response.function_call_arguments.done" || typ == "response.custom_tool_call_input.done":
+		full := ev.Arguments
+		if full == "" {
+			full = ev.Input
+		}
+		if full != "" {
 			p := d.holdCall(ev.OutputIndex, "", "")
 			if p.args.Len() == 0 {
-				p.args.WriteString(ev.Arguments)
+				p.args.WriteString(full)
 			}
 		}
 	case typ == "response.output_item.done" && ev.Item.Type == "web_search_call":
@@ -726,11 +1091,11 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 			}
 			_ = json.Unmarshal(ev.Response, &status)
 			if status.Status == "failed" {
-				text := wireText(status.Error)
-				if text == "" {
-					text = "response failed"
+				got := eventError(status.Error)
+				if got.Text == "" {
+					got.Text = "response failed"
 				}
-				return emit(Event{Kind: evError, Text: text})
+				return emit(got)
 			}
 			reply, err := decodeResponsesReply(ev.Response)
 			if err != nil {
@@ -772,11 +1137,11 @@ func (d *respDecoder) consume(event, data string, emit func(Event) error) error 
 		}
 		_ = json.Unmarshal(ev.Response, &head)
 		if head.Status == "failed" {
-			text := wireText(head.Error)
-			if text == "" {
-				text = "response failed"
+			got := eventError(head.Error)
+			if got.Text == "" {
+				got.Text = "response failed"
 			}
-			return emit(Event{Kind: evError, Text: text})
+			return emit(got)
 		}
 		if err := d.flushPend(emit); err != nil {
 			return err
@@ -820,7 +1185,7 @@ func (d *respDecoder) flushPend(emit func(Event) error) error {
 	d.live = -1
 	for _, idx := range d.order {
 		p := d.pend[idx]
-		if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: p.id, Name: p.name}); err != nil {
+		if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: p.id, Name: p.name, ToolKind: p.kind, Namespace: p.namespace}); err != nil {
 			return err
 		}
 		if p.args.Len() > 0 {
@@ -852,6 +1217,7 @@ type respEncoder struct {
 	thinkID string
 	calls   []map[string]any
 	args    []strings.Builder
+	kinds   []string
 	cur     int
 	usage   Usage
 	stop    string
@@ -919,8 +1285,21 @@ func (e *respEncoder) emit(ev Event) error {
 			return err
 		}
 		e.cur = len(e.calls)
-		e.calls = append(e.calls, map[string]any{"type": "function_call", "call_id": callID(ev.ID), "name": ev.Name, "arguments": ""})
+		item := map[string]any{"type": "function_call", "call_id": callID(ev.ID), "name": ev.Name, "arguments": ""}
+		switch ev.ToolKind {
+		case "custom":
+			item = map[string]any{"type": "custom_tool_call", "call_id": callID(ev.ID), "name": ev.Name}
+		case "tool_search":
+			item = map[string]any{"type": "tool_search_call", "call_id": callID(ev.ID)}
+		default:
+			if ev.Namespace != "" {
+				item["namespace"] = ev.Namespace
+				item["encrypted_function_args"] = []any{}
+			}
+		}
+		e.calls = append(e.calls, item)
 		e.args = append(e.args, strings.Builder{})
+		e.kinds = append(e.kinds, ev.ToolKind)
 		return e.event("response.output_item.added", map[string]any{
 			"type": "response.output_item.added", "output_index": e.index, "item": e.calls[e.cur],
 		})
@@ -929,7 +1308,7 @@ func (e *respEncoder) emit(ev Event) error {
 			return nil
 		}
 		if e.cur < 0 {
-			if err := e.emit(Event{Kind: evToolStart, ID: ev.ID, Name: ev.Name}); err != nil {
+			if err := e.emit(Event{Kind: evToolStart, ID: ev.ID, Name: ev.Name, ToolKind: ev.ToolKind, Namespace: ev.Namespace}); err != nil {
 				return err
 			}
 		}
@@ -938,26 +1317,23 @@ func (e *respEncoder) emit(ev Event) error {
 			idx = ev.Index
 		}
 		e.args[idx].WriteString(ev.Text)
-		return e.event("response.function_call_arguments.delta", map[string]any{
-			"type": "response.function_call_arguments.delta", "output_index": idx, "delta": ev.Text,
+		name, typ := "response.function_call_arguments.delta", "response.function_call_arguments.delta"
+		if idx < len(e.kinds) {
+			switch e.kinds[idx] {
+			case "custom":
+				name, typ = "response.custom_tool_call_input.delta", "response.custom_tool_call_input.delta"
+			case "tool_search":
+				name, typ = "response.tool_search_call.arguments.delta", "response.tool_search_call.arguments.delta"
+			}
+		}
+		return e.event(name, map[string]any{
+			"type": typ, "output_index": idx, "delta": ev.Text,
 		})
 	case evSearch:
-		action := map[string]any{"type": "search", "query": ev.Text}
-		var sources []any
-		for _, h := range ev.Hits {
-			s := map[string]any{"url": h.URL}
-			if h.Title != "" {
-				s["title"] = h.Title
-			}
-			sources = append(sources, s)
-		}
-		if len(sources) > 0 {
-			action["sources"] = sources
-		}
 		return e.event("response.output_item.done", map[string]any{
 			"type": "response.output_item.done", "item": map[string]any{
 				"type": "web_search_call", "status": "completed",
-				"action": action,
+				"action": searchAction(ev.Text, ev.Hits),
 			},
 		})
 	case evImage:
@@ -969,7 +1345,7 @@ func (e *respEncoder) emit(ev Event) error {
 		return e.close()
 	case evError:
 		e.closed = true
-		return e.event("error", map[string]any{"type": "error", "error": map[string]any{"message": ev.Text}})
+		return e.event("error", map[string]any{"type": "error", "error": errorObject(ev, Responses)})
 	}
 	return nil
 }
@@ -1029,13 +1405,21 @@ func (e *respEncoder) endOpen() error {
 		}
 	case "call":
 		for i, call := range e.calls {
-			call["arguments"] = e.args[i].String()
+			kind := ""
+			if i < len(e.kinds) {
+				kind = e.kinds[i]
+			}
+			if kind == "custom" {
+				call["input"] = e.args[i].String()
+			} else {
+				call["arguments"] = e.args[i].String()
+			}
 			e.output = append(e.output, call)
 			if err := e.event("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": i, "item": call}); err != nil {
 				return err
 			}
 		}
-		e.calls, e.args, e.cur = nil, nil, -1
+		e.calls, e.args, e.kinds, e.cur = nil, nil, nil, -1
 	}
 	e.open = ""
 	return nil

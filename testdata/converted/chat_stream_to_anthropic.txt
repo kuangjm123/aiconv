@@ -11,7 +11,7 @@ event: content_block_stop
 data: {"index":0,"type":"content_block_stop"}
 
 event: message_delta
-data: {"delta":{"stop_reason":"end_turn"},"type":"message_delta","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":11,"output_tokens":1}}
+data: {"delta":{"stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":11,"output_tokens":1}}
 
 event: message_stop
 data: {"type":"message_stop"}

@@ -99,9 +99,11 @@ func decodeChatTurn(body []byte) (Turn, error) {
 			flushTools()
 			text, _ := asString(m.Content)
 			if text == "" {
-				text = joinTextParts(chatContent(m.Content))
+				text = joinBlockText(chatContent(m.Content))
 			}
-			t.Instructions = append(t.Instructions, Instruction{Role: strings.ToLower(m.Role), Text: text})
+			// Chat has no developer role: both spell system for every other
+			// protocol. Same-protocol passthrough keeps the original bytes.
+			t.Instructions = append(t.Instructions, Instruction{Role: "system", Text: text})
 		case "user":
 			flushTools()
 			t.Messages = append(t.Messages, Message{Role: "user", Parts: chatContent(m.Content)})
@@ -203,9 +205,10 @@ func assistantChat(m chatMsg) []Part {
 	}
 	parts = append(parts, chatContent(m.Content)...)
 	for _, tc := range m.ToolCalls {
+		sig := googleSignature(tc.ExtraContent)
 		parts = append(parts, Part{
 			Kind: ToolCall, ID: tc.ID, Name: tc.Function.Name,
-			Args: parseArgs(tc.Function.Arguments), Signature: googleSignature(tc.ExtraContent),
+			Args: parseArgs(tc.Function.Arguments), Signature: sig, SignedBy: signatureBy(sig, "gemini"),
 		})
 	}
 	return parts
@@ -366,8 +369,16 @@ func chatToolOf(raw json.RawMessage) (search bool, kept json.RawMessage, fn Tool
 	fn = Tool{Name: t.Function.Name, Description: t.Function.Description, Schema: t.Function.Parameters}
 	if t.Function.Strict != nil {
 		fn.Strict = *t.Function.Strict
+		fn.StrictSaid = true
 	}
 	return false, nil, fn, true
+}
+
+func signatureBy(sig, by string) string {
+	if sig == "" {
+		return ""
+	}
+	return by
 }
 
 func googleToolRaw(raw json.RawMessage, typ string) (json.RawMessage, bool, bool) {
@@ -400,11 +411,9 @@ func googleToolRaw(raw json.RawMessage, typ string) (json.RawMessage, bool, bool
 func encodeChatTurn(t Turn, opt *Options) ([]byte, error) {
 	var msgs []map[string]any
 	for _, in := range t.Instructions {
-		role := in.Role
-		if role != "developer" {
-			role = "system"
-		}
-		msgs = append(msgs, map[string]any{"role": role, "content": in.Text})
+		// Chat has no developer role; decoded developer text is folded into
+		// system by decodeChatTurn.
+		msgs = append(msgs, map[string]any{"role": "system", "content": in.Text})
 	}
 	for _, m := range t.Messages {
 		got, err := chatMessages(m, opt)
@@ -528,7 +537,7 @@ func chatTools(t Turn) []any {
 		if len(bytesTrim(tool.Schema)) > 0 {
 			fn["parameters"] = tool.Schema
 		}
-		if tool.Strict {
+		if tool.Strict && tool.StrictSaid {
 			fn["strict"] = true
 		}
 		out = append(out, map[string]any{"type": "function", "function": fn})
@@ -603,7 +612,7 @@ func chatAssistant(m Message, opt *Options) (map[string]any, error) {
 	var think strings.Builder
 	var text strings.Builder
 	var content []any
-	complex := false
+	richContent := false
 	for _, p := range m.Parts {
 		switch p.Kind {
 		case Thinking:
@@ -613,7 +622,7 @@ func chatAssistant(m Message, opt *Options) (map[string]any, error) {
 		case Search:
 			text.WriteString(searchText(p))
 		case Image:
-			complex = true
+			richContent = true
 			content = append(content, chatImage(p))
 		case File:
 			note, err := fileNote(p, Chat, opt)
@@ -626,13 +635,13 @@ func chatAssistant(m Message, opt *Options) (map[string]any, error) {
 				"id": callID(p.ID), "type": "function",
 				"function": map[string]any{"name": p.Name, "arguments": argsString(p.Args)},
 			}
-			if p.Signature != "" {
+			if p.Signature != "" && p.SignedBy == "gemini" {
 				call["extra_content"] = map[string]any{"google": map[string]any{"thought_signature": p.Signature}}
 			}
 			calls = append(calls, call)
 		}
 	}
-	if complex {
+	if richContent {
 		if text.Len() > 0 {
 			content = append([]any{map[string]any{"type": "text", "text": text.String()}}, content...)
 		}
@@ -717,7 +726,7 @@ func (d *chatDecoder) consume(_, data string, emit func(Event) error) error {
 		return fmt.Errorf("aiconv: invalid chat event: %w", err)
 	}
 	if !blank(chunk.Error) {
-		return emit(Event{Kind: evError, Text: wireText(chunk.Error)})
+		return emit(eventError(chunk.Error))
 	}
 	if !d.started {
 		d.started = true
@@ -815,7 +824,8 @@ func (d *chatDecoder) liveCall(idx int, tc chatCall, emit func(Event) error) err
 		d.live = idx
 	}
 	if tc.ID != "" || tc.Function.Name != "" {
-		if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: tc.ID, Name: tc.Function.Name, Signature: googleSignature(tc.ExtraContent)}); err != nil {
+		sig := googleSignature(tc.ExtraContent)
+		if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: tc.ID, Name: tc.Function.Name, Signature: sig, SignedBy: signatureBy(sig, "gemini")}); err != nil {
 			return err
 		}
 	}
@@ -830,7 +840,8 @@ func (d *chatDecoder) flushTools(emit func(Event) error) error {
 	for _, idx := range d.held {
 		tc := d.hold[idx]
 		if tc.ID != "" || tc.Function.Name != "" {
-			if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: tc.ID, Name: tc.Function.Name, Signature: googleSignature(tc.ExtraContent)}); err != nil {
+			sig := googleSignature(tc.ExtraContent)
+			if err := emit(Event{Kind: evToolStart, Index: idx, HasIndex: true, ID: tc.ID, Name: tc.Function.Name, Signature: sig, SignedBy: signatureBy(sig, "gemini")}); err != nil {
 				return err
 			}
 		}
@@ -940,13 +951,13 @@ func wireText(raw json.RawMessage) string {
 func partEvent(p Part) Event {
 	switch p.Kind {
 	case Text:
-		return Event{Kind: evText, Text: p.Text, Signature: p.Signature}
+		return Event{Kind: evText, Text: p.Text, Signature: p.Signature, SignedBy: p.SignedBy}
 	case Thinking:
-		return Event{Kind: evThink, Text: p.Text, Signature: p.Signature, Sealed: p.Sealed, SealedBy: p.SealedBy}
+		return Event{Kind: evThink, Text: p.Text, Signature: p.Signature, SignedBy: p.SignedBy, Sealed: p.Sealed, SealedBy: p.SealedBy}
 	case Image:
 		return Event{Kind: evImage, Text: p.Data, MediaType: p.MediaType, URL: p.URL}
 	case ToolCall:
-		return Event{Kind: evToolStart, ID: p.ID, Name: p.Name, Signature: p.Signature}
+		return Event{Kind: evToolStart, ID: p.ID, Name: p.Name, Signature: p.Signature, SignedBy: p.SignedBy}
 	case Search:
 		return Event{Kind: evSearch, Text: p.Text, Hits: p.Hits}
 	default:
@@ -992,7 +1003,7 @@ func (e *chatEncoder) emit(ev Event) error {
 		return e.chunk(map[string]any{"reasoning_content": ev.Text}, nil)
 	case evToolStart:
 		delta := map[string]any{"index": ev.Index, "id": callID(ev.ID), "type": "function", "function": map[string]any{"name": ev.Name, "arguments": ""}}
-		if ev.Signature != "" {
+		if ev.Signature != "" && ev.SignedBy == "gemini" {
 			delta["extra_content"] = map[string]any{"google": map[string]any{"thought_signature": ev.Signature}}
 		}
 		return e.chunk(map[string]any{"tool_calls": []any{delta}}, nil)
@@ -1013,7 +1024,7 @@ func (e *chatEncoder) emit(ev Event) error {
 		return e.close()
 	case evError:
 		e.closed = true
-		return e.w.send("", map[string]any{"error": map[string]any{"message": ev.Text, "type": "server_error"}})
+		return e.w.send("", map[string]any{"error": errorObject(ev, Chat)})
 	}
 	return nil
 }

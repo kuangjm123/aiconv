@@ -47,12 +47,20 @@ type Part struct {
 	IsError bool
 	Images  []Part
 
-	// Thinking. Signature is Gemini's thoughtSignature.
-	// Sealed is reasoning the source API sealed; only that API's encoder
-	// writes it back, byte for byte. SealedBy is "anthropic" or "responses".
+	// Thinking. Signature is Gemini's thoughtSignature or Anthropic's
+	// thinking signature. SignedBy records which protocol wrote it
+	// ("anthropic" or "gemini"); an encoder only writes a signature from its
+	// own protocol back out. Sealed is reasoning the source API sealed; only
+	// that API's encoder writes it back, byte for byte. SealedBy is
+	// "anthropic" or "responses".
 	Signature string
+	SignedBy  string
 	Sealed    json.RawMessage
 	SealedBy  string
+
+	// Loads names tools a Responses result asks to load. Responses writes it
+	// back; other protocols drop it.
+	Loads []string
 
 	// Search. Text is the query.
 	Hits []Hit
@@ -76,6 +84,13 @@ type Tool struct {
 	Description string
 	Schema      json.RawMessage
 	Strict      bool
+	// StrictSaid is true when the source protocol explicitly wrote a strict
+	// field. Chat only writes strict when this is set; Responses always writes
+	// it; Anthropic and Gemini ignore it.
+	StrictSaid bool
+	// Deferred marks a tool whose schema is loaded later. Only Responses and
+	// Anthropic read it; this package does not rebuild the loading lifecycle.
+	Deferred bool
 }
 
 // Reasoning is how hard the model was asked to think, and whether the
@@ -104,17 +119,41 @@ type Native struct {
 	Ollama    OllamaNative
 }
 
+// ResponsesToolMeta remembers the Responses shape of a tool that was flattened
+// into a plain IR function.
+type ResponsesToolMeta struct {
+	// Kind is function, custom, namespace, or tool_search.
+	Kind string
+	// Namespace is set when the tool came from a namespace tool. Its IR name is
+	// Namespace + "__" + InnerName.
+	Namespace string
+	InnerName string
+	Format    json.RawMessage
+	Execution string
+}
+
 // ResponsesNative is replayed only when the target is Responses.
 type ResponsesNative struct {
 	Include        []string
 	ClientMetadata json.RawMessage
 	// Text is the text object without its format, which lives on Turn.Format.
 	Text json.RawMessage
+	// AccessPrograms is Responses-only and written back unchanged.
+	AccessPrograms json.RawMessage
+	// WebAccess is web_search.external_web_access, written back only to
+	// Responses.
+	WebAccess json.RawMessage
+	// Tools maps an IR tool name (namespace tools use the flattened name) to
+	// the Responses shape needed to rebuild it.
+	Tools map[string]ResponsesToolMeta
+	// ToolOrder keeps the declaration order behind Tools.
+	ToolOrder []string
 }
 
 // AnthropicNative is replayed only when the target is Anthropic.
 type AnthropicNative struct {
-	Metadata json.RawMessage
+	Metadata   json.RawMessage
+	Safeguards json.RawMessage
 }
 
 // GeminiNative is replayed only when the target is Gemini.
@@ -202,6 +241,10 @@ type Reply struct {
 	// Stop is stop, length, tool, or filter.
 	Stop  string
 	Usage Usage
+	// SafeguardResults and StopDetails are Anthropic-only. Only the Anthropic
+	// encoder writes them back.
+	SafeguardResults json.RawMessage
+	StopDetails      json.RawMessage
 }
 
 func (r Reasoning) active() bool {
@@ -221,6 +264,148 @@ func joinSplitCalls(ms []Message) []Message {
 		out = append(out, Message{Role: m.Role, Parts: cloneParts(m.Parts)})
 	}
 	return out
+}
+
+// normalizeMessages drops empty assistant turns and merges adjacent messages
+// with the same role. Tool results stay on their user message; each encoder
+// places them where its protocol requires.
+func normalizeMessages(ms []Message) []Message {
+	out := make([]Message, 0, len(ms))
+	for _, m := range ms {
+		role := m.Role
+		if role != "assistant" {
+			role = "user"
+		}
+		parts := make([]Part, 0, len(m.Parts))
+		for _, p := range m.Parts {
+			if p.Kind == Text && p.Text == "" && p.Signature == "" {
+				continue
+			}
+			parts = append(parts, p)
+		}
+		if role == "assistant" && emptyParts(parts) {
+			continue
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		if n := len(out); n > 0 && out[n-1].Role == role {
+			out[n-1].Parts = append(out[n-1].Parts, parts...)
+			continue
+		}
+		out = append(out, Message{Role: role, Parts: parts})
+	}
+	return out
+}
+
+// emptyParts reports whether an assistant message carries no real content.
+// An empty text part alone does not count.
+func emptyParts(parts []Part) bool {
+	for _, p := range parts {
+		switch p.Kind {
+		case Text:
+			if strings.TrimSpace(p.Text) != "" || p.Signature != "" {
+				return false
+			}
+		case Thinking:
+			if p.Text != "" || p.Signature != "" || len(p.Sealed) > 0 {
+				return false
+			}
+		case Search:
+			if p.Text != "" || len(p.Hits) > 0 {
+				return false
+			}
+		case Image, File:
+			if p.Data != "" || p.URL != "" {
+				return false
+			}
+		case ToolCall:
+			return false
+		case ToolResult:
+			if strings.TrimSpace(p.Text) != "" || len(p.Images) > 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+const (
+	syntheticToolResult = "[no result was returned for this tool call]"
+	orphanToolResult    = "[orphan tool result] "
+)
+
+type pairedCall struct {
+	id       string
+	name     string
+	msg      int
+	answered bool
+}
+
+// pairToolCalls repairs tool call/result pairing before encoding. Calls with no
+// result get a synthetic result on the next user message, results with no call
+// become text, and repeated results keep only the first.
+func pairToolCalls(ms []Message) []Message {
+	var calls []*pairedCall
+	byID := map[string]*pairedCall{}
+	for i := range ms {
+		var kept []Part
+		for _, p := range ms[i].Parts {
+			switch p.Kind {
+			case ToolCall:
+				if p.ID != "" {
+					c := &pairedCall{id: p.ID, name: p.Name, msg: i}
+					byID[p.ID] = c
+					calls = append(calls, c)
+				}
+				kept = append(kept, p)
+			case ToolResult:
+				if p.CallID != "" {
+					if c, ok := byID[p.CallID]; ok && !c.answered {
+						c.answered = true
+						if p.Name == "" {
+							p.Name = c.name
+						}
+						kept = append(kept, p)
+						continue
+					}
+					if c, ok := byID[p.CallID]; ok && c.answered {
+						// A repeated result for the same call is noise.
+						continue
+					}
+				}
+				text := p.Text
+				if strings.TrimSpace(text) == "" {
+					text = "(no text)"
+				}
+				kept = append(kept, Part{Kind: Text, Text: orphanToolResult + text})
+				kept = append(kept, p.Images...)
+			default:
+				kept = append(kept, p)
+			}
+		}
+		ms[i].Parts = kept
+	}
+	for _, c := range calls {
+		if c.answered {
+			continue
+		}
+		target := -1
+		for j := c.msg + 1; j < len(ms); j++ {
+			if ms[j].Role == "user" {
+				target = j
+				break
+			}
+		}
+		if target < 0 {
+			ms = append(ms, Message{Role: "user"})
+			target = len(ms) - 1
+		}
+		ms[target].Parts = append(ms[target].Parts, Part{
+			Kind: ToolResult, CallID: c.id, Name: c.name, Text: syntheticToolResult,
+		})
+	}
+	return ms
 }
 
 func cloneParts(parts []Part) []Part {
@@ -283,6 +468,22 @@ func normEffort(s string) string {
 	}
 }
 
+// joinBlockText joins text parts with a blank line. Unlike joinTextParts it is
+// only for system/instruction text, where block boundaries matter.
+func joinBlockText(parts []Part) string {
+	var b strings.Builder
+	for _, p := range parts {
+		if p.Kind != Text || strings.TrimSpace(p.Text) == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
 func instructionText(ins []Instruction) string {
 	var b strings.Builder
 	for _, in := range ins {
@@ -335,12 +536,17 @@ func attachmentText(p Part) string {
 	return "[attachment " + mt + "]"
 }
 
-// prepareTurn copies messages so encoding does not alias the caller.
+// prepareTurn copies messages so encoding does not alias the caller, then
+// normalizes roles and repairs tool call/result pairing. Same-protocol request
+// passthrough never reaches here.
 func prepareTurn(t Turn, opt *Options) Turn {
 	if opt != nil && opt.Model != "" {
 		t.Model = opt.Model
 	}
 	t.Messages = joinSplitCalls(t.Messages)
+	fillCallIDs(t.Messages)
+	t.Messages = normalizeMessages(t.Messages)
+	t.Messages = pairToolCalls(t.Messages)
 	return t
 }
 

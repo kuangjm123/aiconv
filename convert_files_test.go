@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -64,6 +65,14 @@ func capturedKind(name string) (Protocol, bool, bool) {
 	return p, stream, true
 }
 
+// normalizeCreatedAt keeps Ollama golden files stable; the converted body
+// carries the current time on every run.
+var createdAt = regexp.MustCompile(`"created_at":"[^"]*"`)
+
+func normalizeCreatedAt(body []byte) []byte {
+	return createdAt.ReplaceAll(body, []byte(`"created_at":"1970-01-01T00:00:00Z"`))
+}
+
 func convertCaptured(t *testing.T, name string, from Protocol, stream bool, body []byte) {
 	t.Helper()
 	stem := strings.TrimSuffix(name, ".txt")
@@ -91,6 +100,9 @@ func convertCaptured(t *testing.T, name string, from Protocol, stream bool, body
 			if err != nil {
 				t.Fatalf("%s→%s: %v", from, to, err)
 			}
+		}
+		if to == Ollama {
+			out = normalizeCreatedAt(out)
 		}
 		back, err := DecodeReply(to, out)
 		if err != nil {

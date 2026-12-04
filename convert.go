@@ -247,9 +247,10 @@ func wireMessage(p Protocol, raw json.RawMessage) error {
 		return &WireError{Protocol: p, Message: s}
 	}
 	var e struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-		Status  string `json:"status"`
+		Type    json.RawMessage `json:"type"`
+		Code    json.RawMessage `json:"code"`
+		Status  json.RawMessage `json:"status"`
+		Message string          `json:"message"`
 	}
 	_ = json.Unmarshal(raw, &e)
 	msg := e.Message
@@ -259,9 +260,79 @@ func wireMessage(p Protocol, raw json.RawMessage) error {
 			msg = msg[:240]
 		}
 	}
-	typ := e.Type
+	typ := rawString(e.Type)
 	if typ == "" {
-		typ = e.Status
+		if _, n := jsonInt(e.Status); !n {
+			typ = rawString(e.Status)
+		}
 	}
-	return &WireError{Protocol: p, Type: typ, Message: msg}
+	return &WireError{
+		Protocol: p, Type: typ, Code: rawString(e.Code),
+		Status: asInt(e.Status), Message: msg, Said: append(json.RawMessage(nil), raw...),
+	}
+}
+
+// errorObject is the Chat/Responses error shape. Code keeps the source
+// protocol's error type; Status becomes a numeric code when present.
+func errorObject(ev Event, to Protocol) map[string]any {
+	m := map[string]any{"message": ev.Text}
+	typ := ev.Code
+	if typ == "" {
+		typ = "server_error"
+	}
+	m["type"] = typ
+	if ev.Status > 0 {
+		m["code"] = ev.Status
+	}
+	if to == Responses {
+		m["code"] = typ
+	}
+	return m
+}
+
+func jsonInt(raw json.RawMessage) (int, bool) {
+	if blank(raw) {
+		return 0, false
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return n, true
+	}
+	return 0, false
+}
+
+// eventError turns a wire error object into an error event without losing its
+// type, code, status, or original JSON.
+func eventError(raw json.RawMessage) Event {
+	ev := Event{Kind: evError, Text: wireText(raw), Said: append(json.RawMessage(nil), raw...)}
+	var e struct {
+		Type    json.RawMessage `json:"type"`
+		Code    json.RawMessage `json:"code"`
+		Status  json.RawMessage `json:"status"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(raw, &e) == nil {
+		if n, ok := jsonInt(e.Code); ok {
+			ev.Status = n
+			// Gemini puts the HTTP code in code and a symbolic status in
+			// status; prefer the symbolic name for cross-protocol error type.
+			if s := rawString(e.Status); s != "" {
+				ev.Code = s
+			} else {
+				ev.Code = rawString(e.Code)
+			}
+		} else {
+			ev.Code = rawString(e.Code)
+			if ev.Code == "" {
+				ev.Code = rawString(e.Type)
+			}
+			if n, ok := jsonInt(e.Status); ok {
+				ev.Status = n
+			}
+		}
+		if ev.Text == "" {
+			ev.Text = e.Message
+		}
+	}
+	return ev
 }

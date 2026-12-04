@@ -44,3 +44,12 @@
 请求侧（`Turn`）、完整回复侧（`Reply`）、用量和停止原因的口径、同协议流的字节拷贝、Ollama 的 NDJSON。网关层的 `holdWriter`、保活和 advisor 不属于协议转换，没有引入。Anthropic 的 `safeguard_results` 和 `stop_details` 在 `Reply` 里没有位置，仍不收。
 
 行为测试在 `stream_flow_test.go`，按协议转化流程逐段走：单块进 Anthropic 的事件序列、同协议拷贝、流收成回复、`<think>` 拆分、交错工具调用、整块 `input`、Responses 的三种收尾、Gemini 信封和签名、密封不外泄。
+
+## 对齐 design_docs 的补充
+
+- `Event` 和 `Part` 增加 `SignedBy`。Anthropic 只写自己来源的 thinking 签名，Gemini 只写自己来源的 `thoughtSignature`，Chat 工具调用只写 Gemini 来源的 `extra_content.google`。
+- Anthropic `tool_use` 没有参数时，编码器在关闭块前补 `input_json_delta: "{}"`。thinking 块的 `content_block_start` 总是带 `thinking: ""` 和 `signature: ""`，签名由后面的 `signature_delta` 补。
+- Anthropic 的 `server_tool_use` 增量会攒成查询，`web_search_tool_result` 收成 `KSearch`；编码器把 `KSearch` 写成 `server_tool_use` 加 `web_search_tool_result` 两个块。
+- Gemini 编码器把 `KSearch` 写成 candidate 的 `groundingMetadata`，不再写成正文。解码器也读取非流式回复里的 `groundingMetadata`。
+- `MALFORMED_FUNCTION_CALL` / `UNEXPECTED_TOOL_CALL` 的 `finishMessage` 里如果有 `call:default_api:…`，恢复成工具事件。
+- `KError` 携带 `Code`、`Status` 和原始 `Said`；Anthropic 的 `safeguard_results` / `stop_details` 同时出现在 `Reply` 和 `Event` 上，只由 Anthropic 编码器写回。
